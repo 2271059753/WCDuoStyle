@@ -1,0 +1,31 @@
+name: Build WCDuoStyle
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install ldid xz
+
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git ~/theos
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+
+      - name: Build rootless deb
+        run: |
+          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 WCD_OBFUSCATE=0
+
+      - name: Upload built deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoStyle-fixed
+          path: packages/*.deb
