@@ -53,8 +53,6 @@ static Class WCDTabBarClass;
 static IMP WCDOriginalTabBarLayout;
 static IMP WCDOriginalTabBarSetSelectedItem;
 static const NSInteger WCDTabSelectedPillTag = 0x57435450; // 'WCTP'
-static const NSInteger WCDTabBottomScrimTag = 0x57435453; // 'WCTS'
-static const NSInteger WCDTabTintOverlayTag = 0x57435454; // 'WCTT'
 
 // Third-party chat input button layout
 static Class WCDInputToolViewBarClass;
@@ -77,15 +75,15 @@ static IMP WCDOriginalWebSearchCapsuleEnabled;
 static IMP WCDOriginalLegacySearchBarLayout;
 static IMP WCDOriginalSearchScreenLayout;
 static IMP WCDOriginalSearchLeftItem;
+static __thread BOOL WCDMountingSearchNavGlass;
 static IMP WCDOriginalBrandSearchHeader;
 static IMP WCDOriginalSearchBackdropProgress;
 static IMP WCDOriginalAddFriendNavigationColor;
 static IMP WCDOriginalAddFriendListColor;
-static IMP WCDOriginalNavBarLayout;
-static IMP WCDOriginalSetRightBarButtonItems;
-static IMP WCDOriginalSetRightBarButtonItem;
+static IMP WCDOriginalUIButtonLayout;
 static IMP WCDOriginalMMUIVCLayout;
 static IMP WCDOriginalTableViewLayout;
+static const NSInteger WCDContactsSeamCoverTag = 0x57435343; // 'WCSC'
 
 
 static IMP WCDOriginalContactsImportCellLayout;
@@ -258,16 +256,14 @@ static WCDFauxGlassView *WCDOwnedGlass(UIView *host) {
     return nil;
 }
 
-static WCDFauxGlassView *WCDAttachFauxGlassImpl(UIView *host, CGRect targetFrame, CGFloat cornerRadius, BOOL forceAttach) {
+static WCDFauxGlassView *WCDAttachFauxGlass(UIView *host, CGRect targetFrame, CGFloat cornerRadius) {
     if (!host || CGRectIsEmpty(targetFrame)) return nil;
     WCDFauxGlassView *glass = WCDOwnedGlass(host);
     if (!glass) {
-        if (!forceAttach && WCDContainsVisualEffectView(host, 0)) return nil;
+        if (WCDContainsVisualEffectView(host, 0)) return nil;
         glass = [[WCDFauxGlassView alloc] initWithFrame:targetFrame];
         [host insertSubview:glass atIndex:0];
     }
-    if (glass.hidden) glass.hidden = NO;
-    if (glass.alpha != 1.0) glass.alpha = 1.0;
     if (glass.glassCornerRadius != cornerRadius) {
         glass.glassCornerRadius = cornerRadius;
         [glass setNeedsLayout];
@@ -279,10 +275,6 @@ static WCDFauxGlassView *WCDAttachFauxGlassImpl(UIView *host, CGRect targetFrame
         [host sendSubviewToBack:glass];
     }
     return glass;
-}
-
-static WCDFauxGlassView *WCDAttachFauxGlass(UIView *host, CGRect targetFrame, CGFloat cornerRadius) {
-    return WCDAttachFauxGlassImpl(host, targetFrame, cornerRadius, NO);
 }
 
 #pragma mark - Visual Switches
@@ -405,6 +397,12 @@ static UIView *WCDHookGlassEffectFactory(id self, SEL selector, UIView *contentV
                                          UIColor *tintColor, BOOL interactive) {
     UIView *result = ((UIView *(*)(id, SEL, UIView *, NSUInteger, CGFloat, UIColor *, BOOL))WCDOriginalGlassFactory)(
         self, selector, contentView, style, cornerRadius, tintColor, interactive);
+    if (WCDMountingSearchNavGlass && (!result || result == contentView) && contentView) {
+        // The stock attachment discards the result if the old OS factory returns its input.
+        result = [[UIView alloc] initWithFrame:contentView.bounds];
+        contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [result addSubview:contentView];
+    }
     if (contentView) {
         NSString *cCls = NSStringFromClass(contentView.class);
         if ([cCls containsString:@"TitleView"] || [cCls containsString:@"BadgeView"]) {
@@ -421,111 +419,17 @@ static UIView *WCDHookGlassEffectFactory(id self, SEL selector, UIView *contentV
     return result;
 }
 
-static UINavigationBar *WCDContainingNavBar(UIView *view) {
-    UIView *cur = view.superview;
-    int depth = 0;
-    while (cur && depth < 16) {
-        if ([cur isKindOfClass:UINavigationBar.class]) return (UINavigationBar *)cur;
-        cur = cur.superview;
-        depth++;
-    }
-    return nil;
-}
-
-static UIViewController *WCDTopVCForNavBar(UINavigationBar *navBar) {
-    if (!navBar) return nil;
-    id delegate = navBar.delegate;
-    if ([delegate isKindOfClass:UINavigationController.class]) {
-        return [(UINavigationController *)delegate topViewController];
-    }
-    return nil;
-}
-
-static BOOL WCDIsRootMainTabNavBar(UINavigationBar *navBar) {
-    if (!navBar) return NO;
-    id delegate = navBar.delegate;
-    if (![delegate isKindOfClass:UINavigationController.class]) return NO;
-    UINavigationController *nav = (UINavigationController *)delegate;
-    return (nav.viewControllers.count == 1 && nav.tabBarController != nil);
-}
-
-static NSInteger WCDCountRealBarButtonItems(NSArray<UIBarButtonItem *> *items) {
-    NSInteger count = 0;
-    for (UIBarButtonItem *item in items) {
-        if (!item) continue;
-        if (item.customView) {
-            UIView *cv = item.customView;
-            if (!cv.hidden && cv.alpha >= 0.01) count++;
-        } else if (item.image || item.title.length > 0) {
-            count++;
-        }
-    }
-    return count;
-}
-
-static BOOL WCDNavBarHasWideRightNativePillWalk(UIView *view, UINavigationBar *navBar, CGRect itemInNav, int depth) {
-    if (!view || depth > 6 || view.hidden || view.alpha < 0.01) return NO;
-    if (view.tag == WCDFauxGlassTag || [view isKindOfClass:WCDFauxGlassView.class]) return NO;
-    BOOL isGlassLayer = ([view isKindOfClass:UIVisualEffectView.class] && ((UIVisualEffectView *)view).effect != nil) ||
-                        [NSStringFromClass(view.class) containsString:@"WCGlassEffectView"];
-    if (isGlassLayer) {
-        CGRect r = [view convertRect:view.bounds toView:navBar];
-        // Strictly match a multi-icon shared pill (width 68..155pt), NEVER full-width navBar background (~390pt)
-        if (r.size.width >= 68.0 && r.size.width <= 155.0 &&
-            r.size.height >= 28.0 && r.size.height <= 56.0 &&
-            CGRectGetMidX(r) > navBar.bounds.size.width * 0.55) {
-            CGRect inter = CGRectIntersection(r, itemInNav);
-            if (!CGRectIsNull(inter) && inter.size.width >= 10.0 && inter.size.height >= 10.0) {
-                return YES;
-            }
-        }
-    }
-    for (UIView *sub in view.subviews) {
-        if (WCDNavBarHasWideRightNativePillWalk(sub, navBar, itemInNav, depth + 1)) return YES;
-    }
-    return NO;
-}
-
-static BOOL WCDIsInScrolledMultiButtonGroup(UIView *barItem) {
-    UINavigationBar *navBar = WCDContainingNavBar(barItem);
-    if (!navBar || navBar.bounds.size.width < 200.0) return NO;
-    CGRect itemInNav = [barItem convertRect:barItem.bounds toView:navBar];
-    if (CGRectIsEmpty(itemInNav)) return NO;
-    if (CGRectGetMidX(itemInNav) <= navBar.bounds.size.width * 0.55) return NO;
-
-    UIViewController *topVC = WCDTopVCForNavBar(navBar);
-    if (topVC) {
-        NSArray<UIBarButtonItem *> *rightItems = topVC.navigationItem.rightBarButtonItems;
-        if (WCDCountRealBarButtonItems(rightItems) >= 2) {
-            return YES;
-        }
-    }
-    if (WCDNavBarHasWideRightNativePillWalk(navBar, navBar, itemInNav, 0)) {
-        return YES;
-    }
-    return NO;
-}
-
 static BOOL WCDIsInsideNavigationButtonBar(UIView *view) {
-    if (!view || !view.superview) return NO;
-    if (WCDRightTopMenuBtnClass && [view isKindOfClass:WCDRightTopMenuBtnClass]) return YES;
     NSString *selfCls = NSStringFromClass(view.class);
-    if ([selfCls containsString:@"TitleView"] || [selfCls containsString:@"TitleControl"]) return NO;
+    if ([selfCls containsString:@"TitleView"]) return NO;
     BOOL inButtonBar = NO;
     BOOL inNavBar = NO;
     UIView *cur = view.superview;
     int depth = 0;
-    while (cur && depth < 14) {
+    while (cur && depth < 6) {
         NSString *cls = NSStringFromClass(cur.class);
-        if ([cls containsString:@"TitleControl"] ||
-            [cls containsString:@"TitleView"] ||
-            [cls containsString:@"SearchBar"]) return NO;
-        if ([cls isEqualToString:@"_UIButtonBarStackView"] ||
-            [cls containsString:@"ButtonBar"] ||
-            [cls containsString:@"BarButton"] ||
-            [cls containsString:@"NavigationBarContent"]) {
-            inButtonBar = YES;
-        }
+        if ([cls containsString:@"TitleControl"] || [cls containsString:@"TitleView"]) return NO;
+        if ([cls isEqualToString:@"_UIButtonBarStackView"]) inButtonBar = YES;
         if ([cur isKindOfClass:UINavigationBar.class]) {
             inNavBar = YES;
             break;
@@ -533,14 +437,10 @@ static BOOL WCDIsInsideNavigationButtonBar(UIView *view) {
         cur = cur.superview;
         depth++;
     }
-    return inNavBar && (inButtonBar || !WCDIsBelowIOS26());
+    return inNavBar && inButtonBar;
 }
 
 static BOOL WCDNavItemHasTextTitle(UIView *view) {
-    if ([view isKindOfClass:UIButton.class]) {
-        NSString *title = [(UIButton *)view titleForState:UIControlStateNormal];
-        if (title.length > 0) return YES;
-    }
     SEL btnSel = sel_registerName("barButton");
     if ([view respondsToSelector:btnSel]) {
         id btn = ((id (*)(id, SEL))objc_msgSend)(view, btnSel);
@@ -552,31 +452,12 @@ static BOOL WCDNavItemHasTextTitle(UIView *view) {
     return NO;
 }
 
-static BOOL WCDNavItemHasBadge(UIView *view, int depth) {
-    if (!view || depth > 3 || view.hidden || view.alpha < 0.01) return NO;
-    if (depth > 0) {
-        NSString *cls = NSStringFromClass(view.class);
-        if ([cls containsString:@"Badge"] || [cls containsString:@"Unread"]) {
-            if (view.bounds.size.width >= 12.0 && view.bounds.size.height >= 12.0) return YES;
-        }
-        if ([view isKindOfClass:UILabel.class]) {
-            NSString *txt = [(UILabel *)view text];
-            if (txt.length > 0) return YES;
-        }
-    }
-    for (UIView *sub in view.subviews) {
-        if (sub.tag == WCDFauxGlassTag) continue;
-        if (WCDNavItemHasBadge(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
-
 static CGSize WCDPadNavButtonSize(UIView *view, CGSize orig) {
     if (!WCDIsInsideNavigationButtonBar(view)) return orig;
     NSString *cls = NSStringFromClass(view.class);
     if ([cls containsString:@"TitleView"]) return orig;
     if (orig.width < 8.0 || orig.height < 12.0 || orig.width > 120.0) return orig;
-    if (!WCDNavItemHasTextTitle(view) && !WCDNavItemHasBadge(view, 0) && orig.width <= 44.0) {
+    if (!WCDNavItemHasTextTitle(view) && orig.width <= 48.0) {
         return CGSizeMake(36.0, 36.0);
     }
     CGFloat w = MAX(36.0, orig.width + 12.0);
@@ -593,69 +474,29 @@ static CGSize WCDHookBarItemSizeThatFits(id self, SEL selector, CGSize size) {
     return WCDPadNavButtonSize(self, orig);
 }
 
-static void WCDRemoveOwnedGlassRecursive(UIView *view, int depth) {
-    if (!view || depth > 5) return;
-    WCDFauxGlassView *oldGlass = WCDOwnedGlass(view);
-    if (oldGlass) {
-        [oldGlass removeFromSuperview];
-    }
-    for (UIView *sub in view.subviews) {
-        WCDRemoveOwnedGlassRecursive(sub, depth + 1);
-    }
-}
-
-static BOOL WCDDescendantHasOwnedGlass(UIView *view, int depth) {
-    if (!view || depth > 4) return NO;
-    for (UIView *sub in view.subviews) {
-        if ([sub isKindOfClass:WCDFauxGlassView.class] && sub.tag == WCDFauxGlassTag) return YES;
-        if (WCDDescendantHasOwnedGlass(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
-
 static void WCDEnhanceBarItemView(UIView *barItem) {
     if (!barItem) return;
-    if (barItem.hidden || barItem.alpha < 0.01 ||
-        !WCDIsInsideNavigationButtonBar(barItem) ||
-        WCDIsInScrolledMultiButtonGroup(barItem)) {
-        WCDFauxGlassView *oldGlass = WCDOwnedGlass(barItem);
-        if (oldGlass) [oldGlass removeFromSuperview];
+    if (barItem.hidden || !WCDIsInsideNavigationButtonBar(barItem)) {
+        UIView *oldGlass = [barItem viewWithTag:WCDFauxGlassTag];
+        if ([oldGlass isKindOfClass:WCDFauxGlassView.class]) {
+            [oldGlass removeFromSuperview];
+        }
         return;
     }
-    for (UIView *anc = barItem.superview; anc && ![anc isKindOfClass:UINavigationBar.class]; anc = anc.superview) {
-        if (WCDOwnedGlass(anc)) {
-            WCDFauxGlassView *oldGlass = WCDOwnedGlass(barItem);
-            if (oldGlass) [oldGlass removeFromSuperview];
-            return;
-        }
-    }
-
     CGRect bounds = barItem.bounds;
     if (bounds.size.width < 8.0 || bounds.size.height < 12.0 || bounds.size.width > 140.0) return;
 
     barItem.clipsToBounds = NO;
-    if (barItem.superview && ![barItem.superview isKindOfClass:UINavigationBar.class]) {
-        barItem.superview.clipsToBounds = NO;
-    }
 
-    UINavigationBar *navBar = WCDContainingNavBar(barItem);
-    BOOL forceAttach = (WCDRightTopMenuBtnClass && [barItem isKindOfClass:WCDRightTopMenuBtnClass]) ||
-                       WCDIsRootMainTabNavBar(navBar);
-
-    BOOL hasText = WCDNavItemHasTextTitle(barItem);
-    BOOL hasBadge = WCDNavItemHasBadge(barItem, 0);
-    if (!hasText && !hasBadge && bounds.size.width <= 54.0) {
-        CGFloat side = 36.0;
-        CGRect pillFrame = CGRectMake(floor((bounds.size.width - side) * 0.5),
-                                      floor((bounds.size.height - side) * 0.5),
-                                      side, side);
-        WCDAttachFauxGlassImpl(barItem, pillFrame, side * 0.5, forceAttach);
+    // Keep glass within bounds so highlight and swipe-back animations stay unclipped.
+    if (bounds.size.width >= 35.0 && bounds.size.height >= 35.0) {
+        WCDAttachFauxGlass(barItem, bounds, MIN(bounds.size.width, bounds.size.height) * 0.5);
         for (UIView *sub in barItem.subviews) {
             if (sub.tag == WCDFauxGlassTag || sub.hidden) continue;
             NSString *sCls = NSStringFromClass(sub.class);
             if ([sCls containsString:@"Badge"] || [sCls containsString:@"RedDot"]) continue;
             CGRect sf = sub.frame;
-            if (sf.size.width < 14.0 && sf.size.height < 14.0) continue;
+            if (sf.size.width < 14.0 && sf.size.height < 14.0) continue; // Skip corner indicators
             if (sf.size.width > 0 && sf.size.height > 0 &&
                 (sf.size.width < bounds.size.width - 1.0 || sf.size.height < bounds.size.height - 1.0)) {
                 sf.origin.x = floor((bounds.size.width - sf.size.width) * 0.5);
@@ -663,163 +504,14 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
                 if (!CGRectEqualToRect(sub.frame, sf)) sub.frame = sf;
             }
         }
-    } else if (bounds.size.width >= 35.0 && bounds.size.height >= 35.0) {
-        CGFloat pillH = MIN(bounds.size.height, 36.0);
-        CGRect pillFrame = CGRectMake(0.0, floor((bounds.size.height - pillH) * 0.5), bounds.size.width, pillH);
-        WCDAttachFauxGlassImpl(barItem, pillFrame, pillH * 0.5, forceAttach);
-        if (!hasBadge) {
-            for (UIView *sub in barItem.subviews) {
-                if (sub.tag == WCDFauxGlassTag || sub.hidden) continue;
-                NSString *sCls = NSStringFromClass(sub.class);
-                if ([sCls containsString:@"Badge"] || [sCls containsString:@"RedDot"]) continue;
-                CGRect sf = sub.frame;
-                if (sf.size.width < 14.0 && sf.size.height < 14.0) continue;
-                if (sf.size.width > 0 && sf.size.height > 0 &&
-                    (sf.size.width < bounds.size.width - 1.0 || sf.size.height < bounds.size.height - 1.0)) {
-                    sf.origin.x = floor((bounds.size.width - sf.size.width) * 0.5);
-                    sf.origin.y = floor((bounds.size.height - sf.size.height) * 0.5);
-                    if (!CGRectEqualToRect(sub.frame, sf)) sub.frame = sf;
-                }
-            }
-        }
     } else {
         CGFloat pillH = 36.0;
-        CGFloat pillW = (bounds.size.width <= 28.0 && !hasBadge) ? 36.0 : (bounds.size.width + 16.0);
+        CGFloat pillW = (bounds.size.width <= 28.0) ? 36.0 : (bounds.size.width + 16.0);
         CGRect pillFrame = CGRectMake(floor((bounds.size.width - pillW) * 0.5),
                                       floor((bounds.size.height - pillH) * 0.5),
                                       pillW, pillH);
-        WCDAttachFauxGlassImpl(barItem, pillFrame, pillH * 0.5, forceAttach);
+        WCDAttachFauxGlass(barItem, pillFrame, pillH * 0.5);
     }
-}
-
-static BOOL WCDViewContainsIconImage(UIView *view, int depth) {
-    if (!view || depth > 3 || view.hidden || view.alpha < 0.01) return NO;
-    if ([view isKindOfClass:UIImageView.class] && ((UIImageView *)view).image != nil) return YES;
-    if ([view isKindOfClass:UIButton.class]) {
-        UIButton *b = (UIButton *)view;
-        if (b.currentImage || b.configuration.image) return YES;
-    }
-    for (UIView *sub in view.subviews) {
-        if (sub.tag == WCDFauxGlassTag) continue;
-        if (WCDViewContainsIconImage(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
-
-static void WCDSyncNavBarRightButtonsWalk(UIView *view, UINavigationBar *navBar, CGFloat navW, BOOL multiRight, int depth) {
-    if (!view || depth > 7 || view.hidden || view.alpha < 0.01) return;
-    NSString *cls = NSStringFromClass(view.class);
-    if ([cls containsString:@"TitleView"] || [cls containsString:@"TitleControl"] || [cls containsString:@"SearchBar"]) return;
-
-    if (multiRight) {
-        CGRect r = [view convertRect:view.bounds toView:navBar];
-        if (CGRectGetMidX(r) > navW * 0.55) {
-            WCDFauxGlassView *g = WCDOwnedGlass(view);
-            if (g) [g removeFromSuperview];
-        }
-    } else {
-        BOOL isKnownBarItem = (WCDBarItemCustomViewClass && [view isKindOfClass:WCDBarItemCustomViewClass]) ||
-                              (WCDRightTopMenuBtnClass && [view isKindOfClass:WCDRightTopMenuBtnClass]);
-        if (isKnownBarItem) {
-            WCDEnhanceBarItemView(view);
-            return;
-        }
-
-        if (WCDIsRootMainTabNavBar(navBar)) {
-            CGRect r = [view convertRect:view.bounds toView:navBar];
-            BOOL isRightSlot = (CGRectGetMidX(r) > navW * 0.72 &&
-                                r.size.width >= 18.0 && r.size.width <= 64.0 &&
-                                r.size.height >= 18.0 && r.size.height <= 56.0);
-            BOOL isBtnCandidate = ([view isKindOfClass:UIControl.class] ||
-                                   [cls containsString:@"ButtonBarButton"] ||
-                                   [cls containsString:@"BarButtonItemView"]);
-            if (isRightSlot && isBtnCandidate && WCDViewContainsIconImage(view, 0)) {
-                BOOL wrapsKnown = NO;
-                for (UIView *sub in view.subviews) {
-                    if ((WCDBarItemCustomViewClass && [sub isKindOfClass:WCDBarItemCustomViewClass]) ||
-                        (WCDRightTopMenuBtnClass && [sub isKindOfClass:WCDRightTopMenuBtnClass]) ||
-                        [sub isKindOfClass:UIControl.class]) {
-                        wrapsKnown = YES;
-                        break;
-                    }
-                }
-                if (!wrapsKnown && !WCDDescendantHasOwnedGlass(view, 0)) {
-                    WCDEnhanceBarItemView(view);
-                    return;
-                }
-            }
-        }
-    }
-
-    for (UIView *sub in view.subviews) {
-        if (sub.tag == WCDFauxGlassTag) continue;
-        WCDSyncNavBarRightButtonsWalk(sub, navBar, navW, multiRight, depth + 1);
-    }
-}
-
-static void WCDHookNavigationBarLayout(id self, SEL selector) {
-    ((void (*)(id, SEL))WCDOriginalNavBarLayout)(self, selector);
-    UINavigationBar *navBar = (UINavigationBar *)self;
-    if (!navBar.window || navBar.hidden || navBar.bounds.size.width < 200.0) return;
-
-    UIViewController *topVC = WCDTopVCForNavBar(navBar);
-    NSArray<UIBarButtonItem *> *rightItems = topVC.navigationItem.rightBarButtonItems;
-    if (rightItems.count == 0 && topVC.navigationItem.rightBarButtonItem) {
-        rightItems = @[topVC.navigationItem.rightBarButtonItem];
-    }
-    BOOL multiRight = (WCDCountRealBarButtonItems(rightItems) >= 2);
-
-    for (UIBarButtonItem *item in rightItems) {
-        if (item.customView && [item.customView isDescendantOfView:navBar]) {
-            if (multiRight) {
-                WCDRemoveOwnedGlassRecursive(item.customView, 0);
-            } else {
-                WCDEnhanceBarItemView(item.customView);
-            }
-        }
-    }
-    WCDSyncNavBarRightButtonsWalk(navBar, navBar, navBar.bounds.size.width, multiRight, 0);
-}
-
-static BOOL WCDItemsContainMainRightMenu(NSArray<UIBarButtonItem *> *items) {
-    if (!WCDRightTopMenuBtnClass) return NO;
-    for (UIBarButtonItem *item in items) {
-        UIView *cv = item.customView;
-        if (!cv) continue;
-        if ([cv isKindOfClass:WCDRightTopMenuBtnClass]) return YES;
-        for (UIView *sub in cv.subviews) {
-            if ([sub isKindOfClass:WCDRightTopMenuBtnClass]) return YES;
-        }
-    }
-    return NO;
-}
-
-static void WCDHookSetRightBarButtonItems(id self, SEL selector, NSArray<UIBarButtonItem *> *items, BOOL animated) {
-    UINavigationItem *navItem = (UINavigationItem *)self;
-    BOOL touchesMainPlus = WCDItemsContainMainRightMenu(navItem.rightBarButtonItems) ||
-                           WCDItemsContainMainRightMenu(items);
-    if (touchesMainPlus && animated) {
-        // Prevent iOS 26/27 Liquid Glass group transition from hiding '+' for 0.6s when scrolling back up.
-        [UIView performWithoutAnimation:^{
-            ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *, BOOL))WCDOriginalSetRightBarButtonItems)(self, selector, items, NO);
-        }];
-        return;
-    }
-    ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *, BOOL))WCDOriginalSetRightBarButtonItems)(self, selector, items, animated);
-}
-
-static void WCDHookSetRightBarButtonItem(id self, SEL selector, UIBarButtonItem *item, BOOL animated) {
-    UINavigationItem *navItem = (UINavigationItem *)self;
-    NSArray<UIBarButtonItem *> *incoming = item ? @[item] : @[];
-    BOOL touchesMainPlus = WCDItemsContainMainRightMenu(navItem.rightBarButtonItems) ||
-                           WCDItemsContainMainRightMenu(incoming);
-    if (touchesMainPlus && animated) {
-        [UIView performWithoutAnimation:^{
-            ((void (*)(id, SEL, UIBarButtonItem *, BOOL))WCDOriginalSetRightBarButtonItem)(self, selector, item, NO);
-        }];
-        return;
-    }
-    ((void (*)(id, SEL, UIBarButtonItem *, BOOL))WCDOriginalSetRightBarButtonItem)(self, selector, item, animated);
 }
 
 static void WCDHookBarItemLayoutSubviews(id self, SEL selector) {
@@ -952,124 +644,14 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     }
 }
 
-@interface WCDTabBottomScrimView : UIView
-@property (nonatomic, strong) CAGradientLayer *scrimLayer;
-- (void)updateScrimColors;
-@end
-
-@implementation WCDTabBottomScrimView
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.tag = WCDTabBottomScrimTag;
-        self.userInteractionEnabled = NO;
-        self.backgroundColor = UIColor.clearColor;
-        _scrimLayer = [CAGradientLayer layer];
-        _scrimLayer.locations = @[@0.0, @0.40, @0.72, @1.0];
-        [self.layer addSublayer:_scrimLayer];
-        [self updateScrimColors];
-    }
-    return self;
-}
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    _scrimLayer.frame = self.bounds;
-}
-- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
-    [super traitCollectionDidChange:previousTraitCollection];
-    [self updateScrimColors];
-}
-- (void)updateScrimColors {
-    BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
-    UIColor *base = isDark ? [UIColor colorWithRed:25.0 / 255.0 green:25.0 / 255.0 blue:25.0 / 255.0 alpha:1.0]
-                           : [UIColor colorWithWhite:0.97 alpha:1.0];
-    _scrimLayer.colors = @[
-        (__bridge id)[base colorWithAlphaComponent:0.0].CGColor,
-        (__bridge id)[base colorWithAlphaComponent:0.75].CGColor,
-        (__bridge id)base.CGColor,
-        (__bridge id)base.CGColor
-    ];
-}
-@end
-
-static UIVisualEffectView *WCDFindFloatingTabGlass(UIView *view, CGFloat barW, int depth) {
-    if (!view || depth > 5 || view.hidden || view.alpha < 0.01) return nil;
-    if ([view isKindOfClass:UIVisualEffectView.class] &&
-        view.bounds.size.width >= barW * 0.65 &&
-        view.bounds.size.height >= 40.0 &&
-        view.bounds.size.height <= 80.0) {
-        return (UIVisualEffectView *)view;
-    }
-    for (UIView *sub in view.subviews) {
-        UIVisualEffectView *found = WCDFindFloatingTabGlass(sub, barW, depth + 1);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static void WCDRefineNativeTabBar(UITabBar *tabBar) {
-    if (![tabBar isKindOfClass:UITabBar.class] || tabBar.hidden) return;
-    CGRect bounds = tabBar.bounds;
-    if (bounds.size.width < 200.0 || bounds.size.height < 48.0) return;
-
-    tabBar.clipsToBounds = NO;
-    WCDTabBottomScrimView *scrim = nil;
-    for (UIView *sub in tabBar.subviews) {
-        if ([sub isKindOfClass:WCDTabBottomScrimView.class] && sub.tag == WCDTabBottomScrimTag) {
-            scrim = (WCDTabBottomScrimView *)sub;
-            break;
-        }
-    }
-    CGFloat scrimTop = floor(bounds.size.height * 0.15);
-    CGRect scrimFrame = CGRectMake(0.0, scrimTop, bounds.size.width, bounds.size.height - scrimTop + 44.0);
-    if (!scrim) {
-        scrim = [[WCDTabBottomScrimView alloc] initWithFrame:scrimFrame];
-        [tabBar insertSubview:scrim atIndex:0];
-    }
-    if (!CGRectEqualToRect(scrim.frame, scrimFrame)) scrim.frame = scrimFrame;
-    if (tabBar.subviews.firstObject != scrim) [tabBar sendSubviewToBack:scrim];
-
-    UIVisualEffectView *glassEffect = WCDFindFloatingTabGlass(tabBar, bounds.size.width, 0);
-    if (glassEffect) {
-        UIView *tint = [glassEffect.contentView viewWithTag:WCDTabTintOverlayTag];
-        if (!tint) {
-            tint = [[UIView alloc] initWithFrame:glassEffect.contentView.bounds];
-            tint.tag = WCDTabTintOverlayTag;
-            tint.userInteractionEnabled = NO;
-            tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            tint.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-                if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-                    return [UIColor colorWithWhite:0.10 alpha:0.46];
-                }
-                return [UIColor colorWithWhite:1.0 alpha:0.22];
-            }];
-            [glassEffect.contentView insertSubview:tint atIndex:0];
-        }
-        if (!CGRectEqualToRect(tint.frame, glassEffect.contentView.bounds)) {
-            tint.frame = glassEffect.contentView.bounds;
-        }
-        if (glassEffect.contentView.subviews.firstObject != tint) {
-            [glassEffect.contentView sendSubviewToBack:tint];
-        }
-    }
-}
-
 static void WCDHookTabBarLayoutSubviews(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalTabBarLayout)(self, selector);
-    if (WCDIsBelowIOS26()) {
-        WCDEnhanceTabBar(self);
-    } else {
-        WCDRefineNativeTabBar(self);
-    }
+    WCDEnhanceTabBar(self);
 }
 
 static void WCDHookTabBarSetSelectedItem(id self, SEL selector, UITabBarItem *item) {
     ((void (*)(id, SEL, UITabBarItem *))WCDOriginalTabBarSetSelectedItem)(self, selector, item);
-    if (WCDIsBelowIOS26()) {
-        WCDEnhanceTabBar(self);
-    } else {
-        WCDRefineNativeTabBar(self);
-    }
+    WCDEnhanceTabBar(self);
 }
 
 #pragma mark - Chat Input Bar Compatibility
@@ -1406,79 +988,256 @@ static UIControl *WCDFindSearchBackControl(UIView *view, NSUInteger depth, BOOL 
     return nil;
 }
 
-static void WCDMountSearchBackGlass(UIView *item, UIView *bar) {
+@interface WCDWeakViewRef : NSObject
+@property (nonatomic, weak) UIView *view;
+@end
+
+@implementation WCDWeakViewRef
+@end
+
+static char WCDSearchNavGlassKey;
+static char WCDSearchBackHostBarKey;
+static char WCDSearchBackHostIconKey;
+
+static void WCDSetWeakViewAssoc(id owner, const void *key, UIView *target) {
+    WCDWeakViewRef *ref = objc_getAssociatedObject(owner, key);
+    if (!ref) {
+        ref = [[WCDWeakViewRef alloc] init];
+        objc_setAssociatedObject(owner, key, ref, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    ref.view = target;
+}
+
+static UIView *WCDGetWeakViewAssoc(id owner, const void *key) {
+    WCDWeakViewRef *ref = objc_getAssociatedObject(owner, key);
+    return ref.view;
+}
+
+static UIView *WCDFindSearchBoxInBar(UIView *bar) {
+    if (!bar) return nil;
+    UIView *box = WCDViewProperty(bar, "searchBoxContainer");
+    if (WCDViewIsVisibleIn(box, bar)) return box;
+    UIView *field = WCDViewProperty(bar, "getTextField");
+    if (WCDViewIsVisibleIn(field, bar)) return field;
+    for (UIView *sub in bar.subviews) {
+        if (sub.hidden || sub.alpha < 0.01) continue;
+        if (sub.bounds.size.width >= bar.bounds.size.width * 0.5 &&
+            sub.bounds.size.height >= 28.0 && sub.bounds.size.height <= 56.0) {
+            return sub;
+        }
+    }
+    return nil;
+}
+
+static UIView *WCDFindBackGlassPlate(UIView *host, UIView *bar) {
+    Class wcGlassCls = NSClassFromString(@"WCGlassEffectView");
+    for (UIView *ancestor = host; ancestor && ancestor != bar; ancestor = ancestor.superview) {
+        if (wcGlassCls && [ancestor isKindOfClass:wcGlassCls]) return ancestor;
+        UIView *existing = objc_getAssociatedObject(ancestor, &WCDSearchNavGlassKey);
+        if (existing && WCDViewIsVisibleIn(existing, bar)) return existing;
+        UIView *tagged = [ancestor viewWithTag:0x57434c47];
+        if (tagged && tagged.superview == ancestor && !tagged.hidden) return tagged;
+        WCDFauxGlassView *owned = WCDOwnedGlass(ancestor);
+        if (owned && !owned.hidden) return owned;
+    }
+    for (UIView *sub in host.subviews) {
+        if (sub.hidden || sub.alpha < 0.01) continue;
+        if ((wcGlassCls && [sub isKindOfClass:wcGlassCls]) ||
+            sub.tag == 0x57434c47 ||
+            [sub isKindOfClass:UIVisualEffectView.class] ||
+            [sub isKindOfClass:WCDFauxGlassView.class]) {
+            return sub;
+        }
+    }
+    if (host.superview && host.superview != bar) {
+        CGRect hostFrame = host.frame;
+        for (UIView *sib in host.superview.subviews) {
+            if (sib == host || sib.hidden || sib.alpha < 0.01) continue;
+            if ((wcGlassCls && [sib isKindOfClass:wcGlassCls]) ||
+                sib.tag == 0x57434c47 ||
+                [sib isKindOfClass:UIVisualEffectView.class]) {
+                CGRect inter = CGRectIntersection(sib.frame, hostFrame);
+                if (!CGRectIsNull(inter) && inter.size.width >= 16.0 && inter.size.height >= 16.0) {
+                    return sib;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static UIView *WCDFindBackIconViewWalk(UIView *view, UIView *skipGlass, int depth) {
+    if (!view || depth > 4 || view == skipGlass || view.hidden || view.alpha < 0.01) return nil;
+    Class wcGlassCls = NSClassFromString(@"WCGlassEffectView");
+    if (depth > 0) {
+        if (view.tag == 0x57434c47 || view.tag == WCDFauxGlassTag ||
+            [view isKindOfClass:WCDFauxGlassView.class] ||
+            [view isKindOfClass:UIVisualEffectView.class] ||
+            (wcGlassCls && [view isKindOfClass:wcGlassCls])) {
+            return nil;
+        }
+        if ([view isKindOfClass:UIImageView.class]) {
+            UIImageView *iv = (UIImageView *)view;
+            if (iv.image && iv.bounds.size.width >= 4.0 && iv.bounds.size.height >= 4.0 &&
+                iv.bounds.size.width <= 40.0 && iv.bounds.size.height <= 40.0) {
+                return iv;
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        UIView *found = WCDFindBackIconViewWalk(sub, skipGlass, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void WCDResetButtonInsets(UIButton *btn) {
+    if (!btn) return;
+    if (btn.contentHorizontalAlignment != UIControlContentHorizontalAlignmentCenter) {
+        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+    }
+    if (btn.contentVerticalAlignment != UIControlContentVerticalAlignmentCenter) {
+        btn.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    }
+    if (!UIEdgeInsetsEqualToEdgeInsets(btn.contentEdgeInsets, UIEdgeInsetsZero)) {
+        btn.contentEdgeInsets = UIEdgeInsetsZero;
+    }
+    if (!UIEdgeInsetsEqualToEdgeInsets(btn.imageEdgeInsets, UIEdgeInsetsZero)) {
+        btn.imageEdgeInsets = UIEdgeInsetsZero;
+    }
+    if (btn.configuration) {
+        NSDirectionalEdgeInsets ins = btn.configuration.contentInsets;
+        if (ins.top != 0.0 || ins.leading != 0.0 || ins.bottom != 0.0 || ins.trailing != 0.0) {
+            UIButtonConfiguration *cfg = [btn.configuration copy];
+            cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+            btn.configuration = cfg;
+        }
+    }
+}
+
+static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *explicitIcon) {
+    if (!host || !bar || !WCDViewIsVisibleIn(host, bar) || CGRectIsEmpty(host.bounds)) return;
+
+    host.clipsToBounds = NO;
+    UIView *plate = WCDFindBackGlassPlate(host, bar);
+    UIView *box = WCDFindSearchBoxInBar(bar);
+
+    // If the attached glass plate is vertically stretched or misaligned with the search box,
+    // normalize it into a clean circle aligned vertically with the search box.
+    if (plate && plate.superview && plate != host && ![host isDescendantOfView:plate] &&
+        WCDViewIsVisibleIn(box, bar)) {
+        CGRect plateInBar = [plate convertRect:plate.bounds toView:bar];
+        CGRect boxInBar = [box convertRect:box.bounds toView:bar];
+        if (boxInBar.size.height >= 28.0 && boxInBar.size.height <= 56.0 &&
+            !CGRectIsEmpty(plateInBar)) {
+            BOOL stretched = (plateInBar.size.height > plateInBar.size.width + 2.0) ||
+                             (plateInBar.size.height > boxInBar.size.height + 3.0) ||
+                             (fabs(CGRectGetMidY(plateInBar) - CGRectGetMidY(boxInBar)) > 1.5);
+            if (stretched) {
+                CGFloat side = MIN(MAX(boxInBar.size.height, 36.0), 44.0);
+                CGFloat midX = CGRectGetMidX(plateInBar);
+                CGFloat midY = CGRectGetMidY(boxInBar);
+                BOOL rtl = (bar.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft);
+                if (!rtl) {
+                    CGFloat maxRight = CGRectGetMinX(boxInBar) - 6.0;
+                    if (midX + side * 0.5 > maxRight) midX = maxRight - side * 0.5;
+                    if (midX - side * 0.5 < 8.0) midX = 8.0 + side * 0.5;
+                } else {
+                    CGFloat minLeft = CGRectGetMaxX(boxInBar) + 6.0;
+                    if (midX - side * 0.5 < minLeft) midX = minLeft + side * 0.5;
+                }
+                CGRect targetInBar = CGRectMake(round(midX - side * 0.5),
+                                                round(midY - side * 0.5),
+                                                side, side);
+                CGRect targetInSuper = [bar convertRect:targetInBar toView:plate.superview];
+                if (fabs(plate.frame.origin.x - targetInSuper.origin.x) > 0.5 ||
+                    fabs(plate.frame.origin.y - targetInSuper.origin.y) > 0.5 ||
+                    fabs(plate.frame.size.width - targetInSuper.size.width) > 0.5 ||
+                    fabs(plate.frame.size.height - targetInSuper.size.height) > 0.5) {
+                    plate.frame = targetInSuper;
+                }
+                WCDMountWechatCapsule(plate);
+            }
+        }
+    }
+
+    if ([host isKindOfClass:UIButton.class]) {
+        WCDResetButtonInsets((UIButton *)host);
+    }
+
+    UIView *iconView = nil;
+    if (explicitIcon && WCDViewIsVisibleIn(explicitIcon, host)) {
+        iconView = explicitIcon;
+    }
+    if (!iconView && [host isKindOfClass:UIButton.class]) {
+        UIImageView *iv = [(UIButton *)host imageView];
+        if (iv && iv.image && WCDViewIsVisibleIn(iv, host)) {
+            iconView = iv;
+        }
+    }
+    if (!iconView) {
+        iconView = WCDFindBackIconViewWalk(host, plate, 0);
+    }
+    if (!iconView || !iconView.superview) return;
+
+    if ([iconView.superview isKindOfClass:UIButton.class]) {
+        WCDResetButtonInsets((UIButton *)iconView.superview);
+    }
+
+    UIView *refGlass = (plate && plate.window && !CGRectIsEmpty(plate.bounds)) ? plate : host;
+    CGRect refInSuper = [refGlass convertRect:refGlass.bounds toView:iconView.superview];
+    if (CGRectIsEmpty(refInSuper)) return;
+
+    CGRect f = iconView.frame;
+    if (f.size.width <= 0.0 || f.size.height <= 0.0) return;
+    f.origin.x = round(CGRectGetMidX(refInSuper) - f.size.width * 0.5);
+    f.origin.y = round(CGRectGetMidY(refInSuper) - f.size.height * 0.5);
+    if (fabs(iconView.frame.origin.x - f.origin.x) > 0.5 ||
+        fabs(iconView.frame.origin.y - f.origin.y) > 0.5) {
+        iconView.frame = f;
+    }
+}
+
+static void WCDMountSearchBackGlassWithIcon(UIView *item, UIView *bar, UIView *explicitIcon) {
     if (!WCDViewIsVisibleIn(item, bar) || CGRectIsEmpty(item.bounds)) return;
     UIView *host = item;
 
-    UIView *stockPlate = [host viewWithTag:0x57434c47];
-    if (stockPlate && stockPlate.superview == host) {
-        stockPlate.hidden = YES;
-        stockPlate.alpha = 0.0;
-    }
-    Class wcGlassCls = NSClassFromString(@"WCGlassEffectView");
-    for (UIView *sub in host.subviews) {
-        if (sub.tag == WCDFauxGlassTag || [sub isKindOfClass:WCDFauxGlassView.class]) continue;
-        if ((wcGlassCls && [sub isKindOfClass:wcGlassCls]) || [sub isKindOfClass:UIVisualEffectView.class]) {
-            sub.hidden = YES;
-            sub.alpha = 0.0;
-        }
-    }
-
-    host.clipsToBounds = NO;
-    if (host.superview && host.superview != bar) {
-        host.superview.clipsToBounds = NO;
-    }
-
-    CGRect b = host.bounds;
-    CGFloat side = 36.0;
-    CGFloat centerX = CGRectGetMidX(b);
-    CGFloat centerY = CGRectGetMidY(b);
-
-    UIView *box = WCDViewProperty(bar, "searchBoxContainer");
-    if (WCDViewIsVisibleIn(box, bar)) {
-        CGRect boxInHost = [box convertRect:box.bounds toView:host];
-        if (boxInHost.size.height >= 28.0 && boxInHost.size.height <= 56.0) {
-            centerY = CGRectGetMidY(boxInHost);
-            side = MIN(MAX(boxInHost.size.height - 2.0, 36.0), 40.0);
-        }
-        if (bar.effectiveUserInterfaceLayoutDirection != UIUserInterfaceLayoutDirectionRightToLeft) {
-            CGFloat maxRight = CGRectGetMinX(boxInHost) - 6.0;
-            if (centerX + side * 0.5 > maxRight && maxRight - side >= -10.0) {
-                centerX = maxRight - side * 0.5;
+    UIView *existingPlate = WCDFindBackGlassPlate(host, bar);
+    if (!existingPlate) {
+        // WeChat uses this attachment for its own floating capsule buttons.
+        SEL attach = sel_registerName("attachCapsuleGlassBackgroundToEntryView:");
+        if (WCDMethodMatches(class_getClassMethod(UIView.class, attach), @encode(id), 3, @encode(id))) {
+            id plate;
+            BOOL previous = WCDMountingSearchNavGlass;
+            WCDMountingSearchNavGlass = WCDIsBelowIOS26();
+            @try {
+                plate = ((id (*)(id, SEL, UIView *))objc_msgSend)(UIView.class, attach, host);
+            } @finally {
+                WCDMountingSearchNavGlass = previous;
+            }
+            if ([plate isKindOfClass:UIView.class]) {
+                objc_setAssociatedObject(host, &WCDSearchNavGlassKey, plate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
     }
 
-    CGRect circleFrame = CGRectMake(floor(centerX - side * 0.5),
-                                    floor(centerY - side * 0.5),
-                                    side, side);
-    WCDAttachFauxGlassImpl(host, circleFrame, side * 0.5, YES);
-
-    if ([host isKindOfClass:UIButton.class]) {
-        UIButton *btn = (UIButton *)host;
-        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
-        btn.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
-        btn.contentEdgeInsets = UIEdgeInsetsZero;
-        btn.imageEdgeInsets = UIEdgeInsetsZero;
-        UIImageView *iv = btn.imageView;
-        if (iv && iv.superview == host && !CGRectIsEmpty(iv.frame)) {
-            CGRect ivf = iv.frame;
-            ivf.origin.x = floor(CGRectGetMidX(circleFrame) - ivf.size.width * 0.5);
-            ivf.origin.y = floor(CGRectGetMidY(circleFrame) - ivf.size.height * 0.5);
-            if (!CGRectEqualToRect(iv.frame, ivf)) iv.frame = ivf;
-        }
+    WCDSetWeakViewAssoc(host, &WCDSearchBackHostBarKey, bar);
+    if (explicitIcon) {
+        WCDSetWeakViewAssoc(host, &WCDSearchBackHostIconKey, explicitIcon);
     }
-    for (UIView *sub in host.subviews) {
-        if (sub.tag == WCDFauxGlassTag || sub.tag == 0x57434c47 || sub.hidden || sub.alpha < 0.01) continue;
-        if ([sub isKindOfClass:UIImageView.class] || [sub isKindOfClass:UIButton.class]) {
-            CGRect sf = sub.frame;
-            if (sf.size.width > 0.0 && sf.size.height > 0.0 &&
-                sf.size.width <= side + 4.0 && sf.size.height <= side + 4.0) {
-                sf.origin.x = floor(CGRectGetMidX(circleFrame) - sf.size.width * 0.5);
-                sf.origin.y = floor(CGRectGetMidY(circleFrame) - sf.size.height * 0.5);
-                if (!CGRectEqualToRect(sub.frame, sf)) sub.frame = sf;
-            }
-        }
+    WCDAlignSearchBackIconAndGlass(host, bar, explicitIcon);
+}
+
+static void WCDMountSearchBackGlass(UIView *item, UIView *bar) {
+    WCDMountSearchBackGlassWithIcon(item, bar, nil);
+}
+
+static void WCDHookUIButtonLayoutSubviews(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalUIButtonLayout)(self, selector);
+    UIView *bar = WCDGetWeakViewAssoc(self, &WCDSearchBackHostBarKey);
+    if (bar && WCDViewIsVisibleIn((UIView *)self, bar)) {
+        UIView *explicitIcon = WCDGetWeakViewAssoc(self, &WCDSearchBackHostIconKey);
+        WCDAlignSearchBackIconAndGlass((UIView *)self, bar, explicitIcon);
     }
 }
 
@@ -1529,215 +1288,285 @@ static UIView *WCDHookBrandSearchHeader(id self, SEL selector, UIViewController 
     return header;
 }
 
-static UIColor *WCDResolveOpaqueColor(UIColor *color, UITraitCollection *tc) {
+static UIColor *WCDResolveOpaqueColorWithMinWhite(UIColor *color, UITraitCollection *tc, CGFloat minWhiteDark) {
     if (!color) return nil;
     UIColor *resolved = tc ? [color resolvedColorWithTraitCollection:tc] : color;
-    CGFloat alpha = 0.0;
-    if ([resolved getWhite:NULL alpha:&alpha] || [resolved getRed:NULL green:NULL blue:NULL alpha:&alpha]) {
-        if (alpha >= 0.95) return resolved;
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 0.0;
+    CGFloat lum = -1.0;
+    if ([resolved getRed:&r green:&g blue:&b alpha:&a]) {
+        if (a < 0.95) return nil;
+        lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    } else if ([resolved getWhite:&lum alpha:&a]) {
+        if (a < 0.95) return nil;
+    } else {
+        return nil;
     }
-    return nil;
+    if (tc && tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+        if (lum < minWhiteDark || lum > 0.20) return nil;
+    }
+    return resolved;
 }
 
-static BOOL WCDIsContactsTabVC(UIViewController *vc) {
+static BOOL WCDIsContactsRootVC(UIViewController *vc) {
     if (!vc) return NO;
-    UITabBarController *tbc = vc.tabBarController;
+    NSString *cls = NSStringFromClass(vc.class);
+    if ([cls containsString:@"Search"] || [cls containsString:@"AddFriend"] ||
+        [cls containsString:@"Detail"] || [cls containsString:@"Select"] ||
+        [cls containsString:@"Picker"] || [cls containsString:@"Import"]) {
+        return NO;
+    }
     UINavigationController *nav = vc.navigationController;
-    if (tbc && nav && nav.viewControllers.firstObject == vc && tbc.viewControllers.count >= 2) {
-        if (tbc.viewControllers[1] == nav || tbc.viewControllers[1] == vc) {
+    if (nav && nav.viewControllers.count > 0 && nav.viewControllers.firstObject != vc) {
+        return NO;
+    }
+    if ([cls isEqualToString:@"ContactsViewController"] ||
+        [cls containsString:@"ContactsViewController"] ||
+        [cls containsString:@"AddressBookViewController"]) {
+        return YES;
+    }
+    NSString *t1 = vc.title;
+    NSString *t2 = vc.navigationItem.title;
+    NSString *t3 = vc.tabBarItem.title;
+    NSArray<NSString *> *titles = @[t1 ?: @"", t2 ?: @"", t3 ?: @""];
+    for (NSString *t in titles) {
+        if ([t isEqualToString:@"通讯录"] || [t isEqualToString:@"通訊錄"] || [t isEqualToString:@"Contacts"]) {
             return YES;
         }
+    }
+    UITabBarController *tbc = vc.tabBarController;
+    if (tbc && nav && tbc.viewControllers.count >= 2 &&
+        (tbc.viewControllers[1] == nav || tbc.viewControllers[1] == vc)) {
+        return YES;
     }
     return NO;
 }
 
-static UIViewController *WCDOwningViewController(UIView *view) {
+static UIViewController *WCDOwningVC(UIView *view) {
     for (UIResponder *r = view.nextResponder; r; r = r.nextResponder) {
-        if ([r isKindOfClass:UIViewController.class]) {
-            return (UIViewController *)r;
-        }
+        if ([r isKindOfClass:UIViewController.class]) return (UIViewController *)r;
     }
     return nil;
 }
 
-static UITableView *WCDFindFirstTableView(UIView *view, int depth) {
+static UITableView *WCDFindContactsTable(UIView *view, int depth) {
     if (!view || depth > 5 || view.hidden) return nil;
     if ([view isKindOfClass:UITableView.class] && view.bounds.size.width >= 200.0) {
         return (UITableView *)view;
     }
     for (UIView *sub in view.subviews) {
-        UITableView *found = WCDFindFirstTableView(sub, depth + 1);
+        UITableView *found = WCDFindContactsTable(sub, depth + 1);
         if (found) return found;
     }
     return nil;
 }
 
-static UIView *WCDFindFirstSearchBar(UIView *view, int depth) {
+static UIView *WCDFindSearchBarInView(UIView *view, int depth) {
     if (!view || depth > 5 || view.hidden) return nil;
     if ((WCDSearchBarClass && [view isKindOfClass:WCDSearchBarClass]) || [view isKindOfClass:UISearchBar.class]) {
         return view;
     }
     for (UIView *sub in view.subviews) {
-        UIView *found = WCDFindFirstSearchBar(sub, depth + 1);
+        UIView *found = WCDFindSearchBarInView(sub, depth + 1);
         if (found) return found;
     }
     return nil;
 }
 
-static UIColor *WCDDetectContactsCellColor(UITableView *table) {
+static UIColor *WCDDetectContactsSurfaceColor(UITableView *table) {
     if (!table) return nil;
     UITraitCollection *tc = table.traitCollection;
+    BOOL isDark = (tc.userInterfaceStyle == UIUserInterfaceStyleDark);
+    // In dark mode, skip #111111 (lum ~0.067) so we pick the real #191919 (lum ~0.098) cell surface.
+    CGFloat minWhiteDark = 0.082;
     for (UITableViewCell *cell in table.visibleCells) {
-        UIColor *c = WCDResolveOpaqueColor(cell.contentView.backgroundColor, tc)
-            ?: WCDResolveOpaqueColor(cell.backgroundColor, tc)
-            ?: WCDResolveOpaqueColor(cell.backgroundView.backgroundColor, tc);
+        if (cell.bounds.size.height < 36.0) continue;
+        UIColor *c = WCDResolveOpaqueColorWithMinWhite(cell.contentView.backgroundColor, tc, minWhiteDark)
+            ?: WCDResolveOpaqueColorWithMinWhite(cell.backgroundColor, tc, minWhiteDark)
+            ?: WCDResolveOpaqueColorWithMinWhite(cell.backgroundView.backgroundColor, tc, minWhiteDark);
         if (c) return c;
         for (UIView *sub in cell.contentView.subviews) {
             if (sub.bounds.size.width >= table.bounds.size.width * 0.8 &&
                 sub.bounds.size.height >= 36.0) {
-                UIColor *sc = WCDResolveOpaqueColor(sub.backgroundColor, tc);
+                UIColor *sc = WCDResolveOpaqueColorWithMinWhite(sub.backgroundColor, tc, minWhiteDark);
                 if (sc) return sc;
             }
         }
     }
-    if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-        id wc = WCDObjectProperty(NSClassFromString(@"WCColor"), "BG_Layer_2");
-        if ([wc isKindOfClass:UIColor.class]) return (UIColor *)wc;
+    if (isDark) {
         return [UIColor colorWithRed:25.0 / 255.0 green:25.0 / 255.0 blue:25.0 / 255.0 alpha:1.0];
     }
-    return WCDResolveOpaqueColor(table.backgroundColor, tc);
+    return WCDResolveOpaqueColorWithMinWhite(table.backgroundColor, tc, 0.0);
 }
 
-static BOOL WCDViewHasVisibleTextOrImage(UIView *view, int depth) {
+static BOOL WCDHasVisibleContent(UIView *view, int depth) {
     if (!view || depth > 3 || view.hidden || view.alpha < 0.01) return NO;
     if ([view isKindOfClass:UILabel.class] && ((UILabel *)view).text.length > 0) return YES;
     if ([view isKindOfClass:UIImageView.class] && ((UIImageView *)view).image != nil) return YES;
     for (UIView *sub in view.subviews) {
-        if (WCDViewHasVisibleTextOrImage(sub, depth + 1)) return YES;
+        if (WCDHasVisibleContent(sub, depth + 1)) return YES;
     }
     return NO;
 }
 
-static void WCDCleanContactsHeaderTree(UIView *view, CGFloat rootW, UIView *searchBox, UIColor *cellColor, int depth) {
+static void WCDCleanContactsHeaderBand(UIView *view, CGFloat rootW, UIView *searchBox, UIColor *surfaceColor, int depth) {
     if (!view || depth > 6 || view == searchBox) return;
-    if (view.tag == WCDFauxGlassTag ||
+    if (view.tag == WCDFauxGlassTag || view.tag == WCDContactsSeamCoverTag ||
         [view isKindOfClass:WCDFauxGlassView.class] ||
         [view isKindOfClass:UIVisualEffectView.class] ||
-        [view isKindOfClass:UITextField.class] ||
-        [view isKindOfClass:UITableViewCell.class]) return;
+        [view isKindOfClass:UITextField.class]) return;
 
     CGRect b = view.bounds;
     if (b.size.width >= rootW * 0.7 && b.size.height > 0.0 && b.size.height <= 16.0 &&
-        !WCDViewHasVisibleTextOrImage(view, 0)) {
+        !WCDHasVisibleContent(view, 0)) {
         if (b.size.height <= 2.5) {
             if (!view.hidden) view.hidden = YES;
             if (view.alpha != 0.0) view.alpha = 0.0;
-        } else if (cellColor) {
-            if (![view.backgroundColor isEqual:cellColor]) view.backgroundColor = cellColor;
-        }
-        for (UIView *sub in view.subviews) {
-            if (sub.bounds.size.width >= rootW * 0.7 && sub.bounds.size.height <= 2.5) {
-                sub.hidden = YES;
-                sub.alpha = 0.0;
-            } else if (cellColor && sub.bounds.size.height <= 16.0 && !WCDViewHasVisibleTextOrImage(sub, 0)) {
-                sub.backgroundColor = cellColor;
-            }
+        } else if (surfaceColor) {
+            if (![view.backgroundColor isEqual:surfaceColor]) view.backgroundColor = surfaceColor;
         }
         return;
     }
-
-    if (cellColor && view.layer.cornerRadius < 4.0 &&
-        fabs(b.size.width - rootW) <= 4.0 && b.size.height >= 12.0) {
-        if (WCDResolveOpaqueColor(view.backgroundColor, view.traitCollection) &&
-            ![view.backgroundColor isEqual:cellColor]) {
-            view.backgroundColor = cellColor;
-        }
-        for (CALayer *layer in view.layer.sublayers) {
-            if (layer.delegate == nil &&
-                layer.bounds.size.width >= rootW * 0.7 &&
-                layer.bounds.size.height > 0.0 &&
-                layer.bounds.size.height <= 16.0) {
-                if (!layer.hidden) layer.hidden = YES;
-                if (layer.opacity != 0.0f) layer.opacity = 0.0f;
-            }
-        }
-    }
-
     for (UIView *sub in view.subviews) {
-        WCDCleanContactsHeaderTree(sub, rootW, searchBox, cellColor, depth + 1);
+        WCDCleanContactsHeaderBand(sub, rootW, searchBox, surfaceColor, depth + 1);
     }
 }
 
-static void WCDFixContactsTable(UITableView *table, UIView *root) {
+static UITableViewCell *WCDFirstContactsDataCell(UITableView *table) {
+    NSInteger sections = MIN(table.numberOfSections, (NSInteger)3);
+    for (NSInteger sec = 0; sec < sections; sec++) {
+        NSInteger rows = [table numberOfRowsInSection:sec];
+        if (rows > 0) {
+            UITableViewCell *c = [table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:sec]];
+            if (c && !c.hidden && c.bounds.size.height >= 36.0) return c;
+            if (rows > 1) {
+                UITableViewCell *c1 = [table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:sec]];
+                if (c1 && !c1.hidden && c1.bounds.size.height >= 36.0) return c1;
+            }
+            return nil;
+        }
+    }
+    return nil;
+}
+
+static void WCDFixContactsBlackLine(UITableView *table, UIView *root) {
     if (!table || !table.window || table.hidden) return;
     CGFloat tableW = table.bounds.size.width;
     if (tableW < 200.0) return;
 
-    UIColor *cellColor = WCDDetectContactsCellColor(table);
-    if (!cellColor) return;
+    UIColor *surfaceColor = WCDDetectContactsSurfaceColor(table);
+    if (!surfaceColor) return;
 
-    if (![table.backgroundColor isEqual:cellColor]) table.backgroundColor = cellColor;
-    if (table.backgroundView && ![table.backgroundView.backgroundColor isEqual:cellColor]) {
-        table.backgroundView.backgroundColor = cellColor;
-    }
-    if (root && WCDResolveOpaqueColor(root.backgroundColor, root.traitCollection) &&
-        ![root.backgroundColor isEqual:cellColor]) {
-        root.backgroundColor = cellColor;
+    // 1. Repaint table background so any 4pt gap between tableHeaderView and row 0 matches cell color
+    if (![table.backgroundColor isEqual:surfaceColor]) table.backgroundColor = surfaceColor;
+    if (table.backgroundView && ![table.backgroundView.backgroundColor isEqual:surfaceColor]) {
+        table.backgroundView.backgroundColor = surfaceColor;
     }
 
-    UIView *searchBar = root ? WCDFindFirstSearchBar(root, 0) : WCDFindFirstSearchBar(table, 0);
+    // 2. Clean section 0 header (including iOS 15+ backgroundConfiguration)
+    UITableViewHeaderFooterView *sec0 = [table headerViewForSection:0];
+    if (sec0 && sec0.bounds.size.height <= 20.0 && !WCDHasVisibleContent(sec0, 0)) {
+        if (sec0.backgroundConfiguration) sec0.backgroundConfiguration = nil;
+        sec0.backgroundColor = surfaceColor;
+        sec0.contentView.backgroundColor = surfaceColor;
+        if (sec0.backgroundView) sec0.backgroundView.backgroundColor = surfaceColor;
+    }
+
+    UIView *headerView = table.tableHeaderView;
+    UIView *searchBar = headerView ? WCDFindSearchBarInView(headerView, 0) : nil;
+    if (!searchBar && root) searchBar = WCDFindSearchBarInView(root, 0);
     UIView *searchBox = searchBar ? WCDViewProperty(searchBar, "searchBoxContainer") : nil;
 
-    if (table.tableHeaderView) {
-        WCDCleanContactsHeaderTree(table.tableHeaderView, tableW, searchBox, cellColor, 0);
+    if (headerView) {
+        WCDCleanContactsHeaderBand(headerView, tableW, searchBox, surfaceColor, 0);
     }
-    if (searchBar) {
-        WCDCleanContactsHeaderTree(searchBar, tableW, searchBox, cellColor, 0);
+    if (searchBar && searchBar != headerView) {
+        WCDCleanContactsHeaderBand(searchBar, tableW, searchBox, surfaceColor, 0);
     }
 
-    // Recolor/hide plain UIView section-0 spacing headers & thin black strips sitting directly inside table.subviews!
+    // 3. Only anchor the seam cover against the actual first row ("新的朋友"), never arbitrary scrolled rows
+    UITableViewCell *firstRealCell = WCDFirstContactsDataCell(table);
+    if (!firstRealCell) return;
+
+    CGFloat firstCellMinY = firstRealCell.frame.origin.y;
+    if (headerView) {
+        CGFloat headerMaxY = CGRectGetMaxY(headerView.frame);
+        if (firstCellMinY < headerMaxY - 4.0 || firstCellMinY > headerMaxY + 24.0) return;
+    }
+
     for (UIView *sub in table.subviews) {
-        if ([sub isKindOfClass:UITableViewCell.class] || sub == table.tableHeaderView || sub == table.backgroundView) continue;
+        if (sub == firstRealCell || sub == headerView || sub == table.backgroundView || sub.tag == WCDContactsSeamCoverTag) continue;
         NSString *cls = NSStringFromClass(sub.class);
         if ([cls containsString:@"Index"] || [cls containsString:@"ScrollIndicator"]) continue;
         CGRect f = sub.frame;
-        if (f.size.width >= tableW * 0.7 && f.size.height > 0.0 && f.size.height <= 16.0 &&
-            !WCDViewHasVisibleTextOrImage(sub, 0)) {
+        BOOL nearSeam = (CGRectGetMaxY(f) >= firstCellMinY - 14.0 && CGRectGetMinY(f) <= firstCellMinY + 4.0);
+        if (nearSeam && f.size.width >= tableW * 0.7 && f.size.height > 0.0 && f.size.height <= 16.0 &&
+            !WCDHasVisibleContent(sub, 0)) {
             if (f.size.height <= 2.5) {
                 sub.hidden = YES;
                 sub.alpha = 0.0;
             } else {
-                if (![sub.backgroundColor isEqual:cellColor]) sub.backgroundColor = cellColor;
-                for (UIView *inner in sub.subviews) {
-                    if (inner.bounds.size.height <= 2.5) {
-                        inner.hidden = YES;
-                        inner.alpha = 0.0;
-                    } else if (!WCDViewHasVisibleTextOrImage(inner, 0)) {
-                        inner.backgroundColor = cellColor;
-                    }
+                sub.backgroundColor = surfaceColor;
+                if ([sub isKindOfClass:UITableViewCell.class]) {
+                    UITableViewCell *spacer = (UITableViewCell *)sub;
+                    spacer.contentView.backgroundColor = surfaceColor;
+                    if (spacer.backgroundView) spacer.backgroundView.backgroundColor = surfaceColor;
                 }
             }
         }
+    }
+
+    for (UIView *sub in firstRealCell.subviews) {
+        if (sub == firstRealCell.contentView) continue;
+        CGRect f = sub.frame;
+        if (f.origin.y <= 4.0 && f.size.width >= tableW * 0.7 && f.size.height > 0.0 && f.size.height <= 6.0 &&
+            !WCDHasVisibleContent(sub, 0)) {
+            sub.hidden = YES;
+            sub.alpha = 0.0;
+        }
+    }
+
+    // 4. Seamless failsafe cover strictly in the empty padding between searchBox pill and row 0 ("新的朋友")
+    CGFloat minAllowedY = firstCellMinY - 8.0;
+    if (searchBox && WCDViewIsVisibleIn(searchBox, table)) {
+        CGRect boxInTable = [searchBox convertRect:searchBox.bounds toView:table];
+        CGFloat boxBottom = CGRectGetMaxY(boxInTable) + 2.0;
+        if (boxBottom > minAllowedY) minAllowedY = boxBottom;
+    }
+    CGFloat coverY = floor(minAllowedY);
+    CGFloat coverBottom = ceil(firstCellMinY + 2.0);
+    CGFloat coverH = coverBottom - coverY;
+    if (coverH >= 4.0 && coverH <= 14.0) {
+        UIView *cover = [table viewWithTag:WCDContactsSeamCoverTag];
+        if (!cover || cover.superview != table) {
+            cover = [[UIView alloc] initWithFrame:CGRectZero];
+            cover.tag = WCDContactsSeamCoverTag;
+            cover.userInteractionEnabled = NO;
+            [table addSubview:cover];
+        }
+        CGRect targetFrame = CGRectMake(0.0, coverY, tableW, coverH);
+        if (!CGRectEqualToRect(cover.frame, targetFrame)) cover.frame = targetFrame;
+        if (![cover.backgroundColor isEqual:surfaceColor]) cover.backgroundColor = surfaceColor;
+        [table bringSubviewToFront:cover];
     }
 }
 
 static void WCDHookMMUIVCLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalMMUIVCLayout)(self, selector);
     UIViewController *vc = (UIViewController *)self;
-    if (!WCDIsContactsTabVC(vc)) return;
+    if (!WCDIsContactsRootVC(vc)) return;
     UIView *root = vc.viewIfLoaded;
     if (!root || !root.window) return;
-    UITableView *table = WCDFindFirstTableView(root, 0);
-    if (table) WCDFixContactsTable(table, root);
+    UITableView *table = WCDFindContactsTable(root, 0);
+    if (table) WCDFixContactsBlackLine(table, root);
 }
 
 static void WCDHookTableViewLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalTableViewLayout)(self, selector);
     UITableView *table = (UITableView *)self;
     if (!table.window || table.hidden || table.bounds.size.width < 200.0) return;
-    UIViewController *vc = WCDOwningViewController(table);
-    if (WCDIsContactsTabVC(vc)) {
-        WCDFixContactsTable(table, vc.viewIfLoaded);
+    UIViewController *vc = WCDOwningVC(table);
+    if (WCDIsContactsRootVC(vc)) {
+        WCDFixContactsBlackLine(table, vc.viewIfLoaded);
     }
 }
 
@@ -1750,10 +1579,10 @@ static void WCDHookSearchBarLayoutSubviews(id self, SEL selector) {
         }
     }
     WCDStyleSearchBar(self);
-    UIViewController *vc = WCDOwningViewController(self);
-    if (WCDIsContactsTabVC(vc)) {
-        UITableView *table = WCDFindFirstTableView(vc.viewIfLoaded, 0);
-        if (table) WCDFixContactsTable(table, vc.viewIfLoaded);
+    UIViewController *vc = WCDOwningVC(self);
+    if (WCDIsContactsRootVC(vc)) {
+        UITableView *table = WCDFindContactsTable(vc.viewIfLoaded, 0);
+        if (table) WCDFixContactsBlackLine(table, vc.viewIfLoaded);
     }
 }
 
@@ -1779,7 +1608,7 @@ static void WCDHookSearchScreenLayout(id self, SEL selector) {
             }
         }
     }
-    WCDMountSearchBackGlass(back, container);
+    WCDMountSearchBackGlassWithIcon(back, container, icon);
 }
 
 static void WCDHookLegacySearchBarLayout(id self, SEL selector) {
@@ -2013,19 +1842,6 @@ static void WCDCleanExistingViews(UIView *view) {
     if (WCDRightTopMenuBtnClass && [view isKindOfClass:WCDRightTopMenuBtnClass]) {
         WCDEnhanceBarItemView(view);
     }
-    if ([view isKindOfClass:UINavigationBar.class]) {
-        UINavigationBar *nb = (UINavigationBar *)view;
-        UIViewController *topVC = WCDTopVCForNavBar(nb);
-        BOOL multiRight = (WCDCountRealBarButtonItems(topVC.navigationItem.rightBarButtonItems) >= 2);
-        WCDSyncNavBarRightButtonsWalk(nb, nb, nb.bounds.size.width, multiRight, 0);
-    }
-    if (WCDTabBarClass && [view isKindOfClass:WCDTabBarClass]) {
-        if (WCDIsBelowIOS26()) {
-            WCDEnhanceTabBar((UITabBar *)view);
-        } else {
-            WCDRefineNativeTabBar((UITabBar *)view);
-        }
-    }
     if (WCDIsBelowIOS26()) {
         if (WCDSoftEdgeViewClass && [view isKindOfClass:WCDSoftEdgeViewClass]) {
             WCDDisableBrokenBackdrop(view);
@@ -2035,6 +1851,9 @@ static void WCDCleanExistingViews(UIView *view) {
         }
         if (WCDFallbackContainerClass && [view isKindOfClass:WCDFallbackContainerClass]) {
             WCDEnhanceFallbackContainer(view);
+        }
+        if (WCDTabBarClass && [view isKindOfClass:WCDTabBarClass]) {
+            WCDEnhanceTabBar((UITabBar *)view);
         }
     }
     for (UIView *subview in view.subviews) {
@@ -2297,15 +2116,9 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     installed += WCDInstallMethod(NSClassFromString(@"WCSearchViewController"), @selector(viewDidLayoutSubviews),
                                   (IMP)WCDHookSearchScreenLayout, &WCDOriginalSearchScreenLayout,
                                   @encode(void), 2, NULL);
-    installed += WCDInstallMethod(UINavigationBar.class, @selector(layoutSubviews),
-                                  (IMP)WCDHookNavigationBarLayout, &WCDOriginalNavBarLayout,
+    installed += WCDInstallMethod(UIButton.class, @selector(layoutSubviews),
+                                  (IMP)WCDHookUIButtonLayoutSubviews, &WCDOriginalUIButtonLayout,
                                   @encode(void), 2, NULL);
-    installed += WCDInstallMethod(UINavigationItem.class, @selector(setRightBarButtonItems:animated:),
-                                  (IMP)WCDHookSetRightBarButtonItems, &WCDOriginalSetRightBarButtonItems,
-                                  @encode(void), 4, NULL);
-    installed += WCDInstallMethod(UINavigationItem.class, @selector(setRightBarButtonItem:animated:),
-                                  (IMP)WCDHookSetRightBarButtonItem, &WCDOriginalSetRightBarButtonItem,
-                                  @encode(void), 4, NULL);
     installed += WCDInstallMethod(NSClassFromString(@"MMUIViewController"), @selector(viewDidLayoutSubviews),
                                   (IMP)WCDHookMMUIVCLayout, &WCDOriginalMMUIVCLayout,
                                   @encode(void), 2, NULL);
@@ -2327,16 +2140,6 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     installed += WCDInstallMethod(UIView.class, @selector(forwardingTargetForSelector:),
                                   (IMP)WCDHookUIViewForwardingTarget, &WCDOriginalUIViewForwardingTarget,
                                   @encode(id), 3, @encode(SEL));
-
-    WCDTabBarClass = NSClassFromString(@"MMTabBar");
-    if (WCDTabBarClass) {
-        installed += WCDInstallMethod(WCDTabBarClass, @selector(layoutSubviews),
-                                      (IMP)WCDHookTabBarLayoutSubviews, &WCDOriginalTabBarLayout,
-                                      @encode(void), 2, NULL);
-        installed += WCDInstallMethod(WCDTabBarClass, @selector(setSelectedItem:),
-                                      (IMP)WCDHookTabBarSetSelectedItem, &WCDOriginalTabBarSetSelectedItem,
-                                      @encode(void), 3, @encode(id));
-    }
 
     if (!WCDIsBelowIOS26()) {
         installed += WCDInstallMethod(NSClassFromString(@"WCGlassEffectView"), @selector(layoutSubviews),
@@ -2402,6 +2205,16 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     installed += WCDInstallMethod(object_getClass(UIView.class), factorySel,
                                   (IMP)WCDHookGlassEffectFactory, &WCDOriginalGlassFactory,
                                   @encode(id), 7, NULL);
+
+    WCDTabBarClass = NSClassFromString(@"MMTabBar");
+    if (WCDTabBarClass) {
+        installed += WCDInstallMethod(WCDTabBarClass, @selector(layoutSubviews),
+                                      (IMP)WCDHookTabBarLayoutSubviews, &WCDOriginalTabBarLayout,
+                                      @encode(void), 2, NULL);
+        installed += WCDInstallMethod(WCDTabBarClass, @selector(setSelectedItem:),
+                                      (IMP)WCDHookTabBarSetSelectedItem, &WCDOriginalTabBarSetSelectedItem,
+                                      @encode(void), 3, @encode(id));
+    }
 
     WCDBizGlassViewClass = NSClassFromString(@"BizLiquidGlassBGView");
     if (WCDBizGlassViewClass) {
