@@ -83,7 +83,16 @@ static IMP WCDOriginalAddFriendListColor;
 static IMP WCDOriginalUIButtonLayout;
 static IMP WCDOriginalMMUIVCLayout;
 static IMP WCDOriginalTableViewLayout;
+static IMP WCDOriginalSetRightBarButtonItemsAnimated;
+static IMP WCDOriginalSetRightBarButtonItems;
+static IMP WCDOriginalSetRightBarButtonItemAnimated;
+static IMP WCDOriginalSetRightBarButtonItem;
+static IMP WCDOriginalSetRightBarButtonItemGroups;
+static IMP WCDOriginalBarItemSetHidden;
+static IMP WCDOriginalBarItemSetHidesSharedBg;
 static const NSInteger WCDContactsSeamCoverTag = 0x57435343; // 'WCSC'
+static __weak UINavigationItem *WCDMainFrameNavItem;
+static __weak UINavigationBar *WCDMainFrameNavBar;
 
 
 static IMP WCDOriginalContactsImportCellLayout;
@@ -283,7 +292,16 @@ static BOOL WCDHookReturnYES(id self, SEL selector) {
     return YES;
 }
 
+static void WCDTrackMainFrameNavItem(UIViewController *vc) {
+    if (!vc) return;
+    if (vc.navigationItem) WCDMainFrameNavItem = vc.navigationItem;
+    if (vc.navigationController.navigationBar) WCDMainFrameNavBar = vc.navigationController.navigationBar;
+}
+
 static BOOL WCDHookUsesContactListSearchBarStyle(id self, SEL selector) {
+    if ([self isKindOfClass:UIViewController.class]) {
+        WCDTrackMainFrameNavItem((UIViewController *)self);
+    }
     if (WCDOriginalUsesContactListSearchBarStyle &&
         ((BOOL (*)(id, SEL))WCDOriginalUsesContactListSearchBarStyle)(self, selector)) {
         return YES;
@@ -532,6 +550,106 @@ static void WCDHookRightTopMenuLayout(id self, SEL selector) {
 static void WCDHookRightTopMenuDidMove(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalRightTopMenuDidMove)(self, selector);
     WCDEnhanceBarItemView(self);
+}
+
+static BOOL WCDIsMainFrameBarButtonItem(UIBarButtonItem *item) {
+    UINavigationItem *mainNavItem = WCDMainFrameNavItem;
+    if (!item || !mainNavItem) return NO;
+    if (mainNavItem.rightBarButtonItem == item) return YES;
+    for (UIBarButtonItem *candidate in mainNavItem.rightBarButtonItems) {
+        if (candidate == item) return YES;
+    }
+    if (@available(iOS 16.0, *)) {
+        for (UIBarButtonItemGroup *group in mainNavItem.rightBarButtonItemGroups) {
+            for (UIBarButtonItem *candidate in group.barButtonItems) {
+                if (candidate == item) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void WCDRunWithoutNavBarTransition(void (^block)(void)) {
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        block();
+        UINavigationBar *bar = WCDMainFrameNavBar;
+        if (bar && bar.window && !bar.hidden) {
+            [bar layoutIfNeeded];
+        }
+        [CATransaction commit];
+    }];
+}
+
+static void WCDHookSetRightBarButtonItemsAnimated(id self, SEL selector, NSArray<UIBarButtonItem *> *items, BOOL animated) {
+    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *, BOOL))WCDOriginalSetRightBarButtonItemsAnimated)(self, selector, items, NO);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *, BOOL))WCDOriginalSetRightBarButtonItemsAnimated)(self, selector, items, animated);
+}
+
+static void WCDHookSetRightBarButtonItems(id self, SEL selector, NSArray<UIBarButtonItem *> *items) {
+    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *))WCDOriginalSetRightBarButtonItems)(self, selector, items);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *))WCDOriginalSetRightBarButtonItems)(self, selector, items);
+}
+
+static void WCDHookSetRightBarButtonItemAnimated(id self, SEL selector, UIBarButtonItem *item, BOOL animated) {
+    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, UIBarButtonItem *, BOOL))WCDOriginalSetRightBarButtonItemAnimated)(self, selector, item, NO);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, UIBarButtonItem *, BOOL))WCDOriginalSetRightBarButtonItemAnimated)(self, selector, item, animated);
+}
+
+static void WCDHookSetRightBarButtonItem(id self, SEL selector, UIBarButtonItem *item) {
+    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, UIBarButtonItem *))WCDOriginalSetRightBarButtonItem)(self, selector, item);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, UIBarButtonItem *))WCDOriginalSetRightBarButtonItem)(self, selector, item);
+}
+
+static void WCDHookSetRightBarButtonItemGroups(id self, SEL selector, NSArray<UIBarButtonItemGroup *> *groups) {
+    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, NSArray<UIBarButtonItemGroup *> *))WCDOriginalSetRightBarButtonItemGroups)(self, selector, groups);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, NSArray<UIBarButtonItemGroup *> *))WCDOriginalSetRightBarButtonItemGroups)(self, selector, groups);
+}
+
+static void WCDHookBarItemSetHidden(id self, SEL selector, BOOL hidden) {
+    if (WCDIsMainFrameBarButtonItem((UIBarButtonItem *)self)) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, BOOL))WCDOriginalBarItemSetHidden)(self, selector, hidden);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, BOOL))WCDOriginalBarItemSetHidden)(self, selector, hidden);
+}
+
+static void WCDHookBarItemSetHidesSharedBg(id self, SEL selector, BOOL hides) {
+    if (WCDIsMainFrameBarButtonItem((UIBarButtonItem *)self)) {
+        WCDRunWithoutNavBarTransition(^{
+            ((void (*)(id, SEL, BOOL))WCDOriginalBarItemSetHidesSharedBg)(self, selector, hides);
+        });
+        return;
+    }
+    ((void (*)(id, SEL, BOOL))WCDOriginalBarItemSetHidesSharedBg)(self, selector, hides);
 }
 
 #pragma mark - Floating Glass Tab Bar (iOS < 26)
@@ -998,6 +1116,7 @@ static UIControl *WCDFindSearchBackControl(UIView *view, NSUInteger depth, BOOL 
 static char WCDSearchNavGlassKey;
 static char WCDSearchBackHostBarKey;
 static char WCDSearchBackHostIconKey;
+static char WCDSearchBackAlignPendingKey;
 
 static void WCDSetWeakViewAssoc(id owner, const void *key, UIView *target) {
     WCDWeakViewRef *ref = objc_getAssociatedObject(owner, key);
@@ -1066,29 +1185,36 @@ static UIView *WCDFindBackGlassPlate(UIView *host, UIView *bar) {
     return nil;
 }
 
-static UIView *WCDFindBackIconViewWalk(UIView *view, UIView *skipGlass, int depth) {
-    if (!view || depth > 4 || view == skipGlass || view.hidden || view.alpha < 0.01) return nil;
-    Class wcGlassCls = NSClassFromString(@"WCGlassEffectView");
+static void WCDCollectIconCandidatesWalk(UIView *view, UIView *bar, CGRect refRectInBar, UIView *skipBox,
+                                         NSMutableArray<UIView *> *outViews, int depth) {
+    if (!view || depth > 7 || view == skipBox || view.hidden || view.alpha < 0.01) return;
+    if (view.tag == WCDFauxGlassTag || [view isKindOfClass:WCDFauxGlassView.class]) return;
     if (depth > 0) {
-        if (view.tag == 0x57434c47 || view.tag == WCDFauxGlassTag ||
-            [view isKindOfClass:WCDFauxGlassView.class] ||
-            [view isKindOfClass:UIVisualEffectView.class] ||
-            (wcGlassCls && [view isKindOfClass:wcGlassCls])) {
-            return nil;
-        }
         if ([view isKindOfClass:UIImageView.class]) {
             UIImageView *iv = (UIImageView *)view;
             if (iv.image && iv.bounds.size.width >= 4.0 && iv.bounds.size.height >= 4.0 &&
-                iv.bounds.size.width <= 40.0 && iv.bounds.size.height <= 40.0) {
-                return iv;
+                iv.bounds.size.width <= 52.0 && iv.bounds.size.height <= 52.0) {
+                CGRect r = [iv convertRect:iv.bounds toView:bar];
+                CGRect expanded = CGRectInset(refRectInBar, -22.0, -22.0);
+                if (CGRectIntersectsRect(r, expanded)) {
+                    if (![outViews containsObject:iv]) [outViews addObject:iv];
+                }
+            }
+        } else if ([view isKindOfClass:UILabel.class]) {
+            UILabel *lbl = (UILabel *)view;
+            if (lbl.text.length > 0 && lbl.text.length <= 2 &&
+                lbl.bounds.size.width >= 4.0 && lbl.bounds.size.width <= 40.0 &&
+                lbl.bounds.size.height >= 4.0 && lbl.bounds.size.height <= 40.0) {
+                CGRect r = [lbl convertRect:lbl.bounds toView:bar];
+                if (CGRectIntersectsRect(r, CGRectInset(refRectInBar, -18.0, -18.0))) {
+                    if (![outViews containsObject:lbl]) [outViews addObject:lbl];
+                }
             }
         }
     }
     for (UIView *sub in view.subviews) {
-        UIView *found = WCDFindBackIconViewWalk(sub, skipGlass, depth + 1);
-        if (found) return found;
+        WCDCollectIconCandidatesWalk(sub, bar, refRectInBar, skipBox, outViews, depth + 1);
     }
-    return nil;
 }
 
 static void WCDResetButtonInsets(UIButton *btn) {
@@ -1115,6 +1241,60 @@ static void WCDResetButtonInsets(UIButton *btn) {
     }
 }
 
+static void WCDTranslateViewCenterToPlate(UIView *view, UIView *plate) {
+    if (!view || !plate || !view.superview || view == plate) return;
+    if ([plate isDescendantOfView:view]) return;
+    if (CGRectIsEmpty(plate.bounds) || CGRectIsEmpty(view.bounds)) return;
+
+    if ([view isKindOfClass:UIImageView.class]) {
+        UIImageView *iv = (UIImageView *)view;
+        if (iv.image && !UIEdgeInsetsEqualToEdgeInsets(iv.image.alignmentRectInsets, UIEdgeInsetsZero)) {
+            iv.image = [iv.image imageWithAlignmentRectInsets:UIEdgeInsetsZero];
+        }
+        if (iv.bounds.size.width >= plate.bounds.size.width - 4.0 &&
+            iv.bounds.size.height >= plate.bounds.size.height - 4.0) {
+            if (iv.contentMode != UIViewContentModeCenter) {
+                iv.contentMode = UIViewContentModeCenter;
+            }
+        }
+    }
+
+    // Convert plate center into view.superview coordinate space and compute idempotent translation
+    // relative to view.center (which is unaffected by view.transform!).
+    CGPoint plateCenterInPlate = CGPointMake(CGRectGetMidX(plate.bounds), CGRectGetMidY(plate.bounds));
+    CGPoint targetCenter = [plate convertPoint:plateCenterInPlate toView:view.superview];
+    CGFloat dx = round(targetCenter.x - view.center.x);
+    CGFloat dy = round(targetCenter.y - view.center.y);
+    if (fabs(dx) > 36.0 || fabs(dy) > 36.0) return;
+
+    CGAffineTransform desired = (fabs(dx) <= 0.5 && fabs(dy) <= 0.5)
+        ? CGAffineTransformIdentity
+        : CGAffineTransformMakeTranslation(dx, dy);
+    if (!CGAffineTransformEqualToTransform(view.transform, desired)) {
+        view.transform = desired;
+    }
+}
+
+static void WCDCenterStandaloneLayers(UIView *host, UIView *plate) {
+    if (!host || !plate || CGRectIsEmpty(plate.bounds)) return;
+    CGPoint plateMidInHost = [plate convertPoint:CGPointMake(CGRectGetMidX(plate.bounds), CGRectGetMidY(plate.bounds))
+                                          toView:host];
+    for (CALayer *layer in host.layer.sublayers) {
+        if (layer.delegate != nil || layer.hidden || layer.opacity < 0.01f) continue;
+        CGRect b = layer.bounds;
+        if (b.size.width >= 4.0 && b.size.width <= 36.0 &&
+            b.size.height >= 4.0 && b.size.height <= 36.0) {
+            CGPoint targetPos = CGPointMake(round(plateMidInHost.x), round(plateMidInHost.y));
+            if (fabs(layer.position.x - targetPos.x) > 0.5 || fabs(layer.position.y - targetPos.y) > 0.5) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                layer.position = targetPos;
+                [CATransaction commit];
+            }
+        }
+    }
+}
+
 static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *explicitIcon) {
     if (!host || !bar || !WCDViewIsVisibleIn(host, bar) || CGRectIsEmpty(host.bounds)) return;
 
@@ -1122,8 +1302,7 @@ static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *ex
     UIView *plate = WCDFindBackGlassPlate(host, bar);
     UIView *box = WCDFindSearchBoxInBar(bar);
 
-    // If the attached glass plate is vertically stretched or misaligned with the search box,
-    // normalize it into a clean circle aligned vertically with the search box.
+    // Normalize glass plate into a clean circle aligned vertically with the search box if stretched.
     if (plate && plate.superview && plate != host && ![host isDescendantOfView:plate] &&
         WCDViewIsVisibleIn(box, bar)) {
         CGRect plateInBar = [plate convertRect:plate.bounds toView:bar];
@@ -1165,37 +1344,91 @@ static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *ex
         WCDResetButtonInsets((UIButton *)host);
     }
 
-    UIView *iconView = nil;
-    if (explicitIcon && WCDViewIsVisibleIn(explicitIcon, host)) {
-        iconView = explicitIcon;
+    UIView *refGlass = (plate && plate.window && !CGRectIsEmpty(plate.bounds)) ? plate : host;
+    CGRect refInBar = [refGlass convertRect:refGlass.bounds toView:bar];
+    if (CGRectIsEmpty(refInBar)) return;
+
+    // Case A: plate is NOT a descendant of host, and host itself is smaller / off-center inside plate
+    if (plate && plate != host && ![plate isDescendantOfView:host] &&
+        host.bounds.size.width <= plate.bounds.size.width - 4.0) {
+        WCDTranslateViewCenterToPlate(host, refGlass);
     }
-    if (!iconView && [host isKindOfClass:UIButton.class]) {
+
+    // Case B: collect every icon candidate inside host, explicitIcon (even if sibling in bar!), or bar near plate
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    if (explicitIcon && explicitIcon != plate && WCDViewIsVisibleIn(explicitIcon, bar)) {
+        [candidates addObject:explicitIcon];
+    }
+    if ([host isKindOfClass:UIButton.class]) {
         UIImageView *iv = [(UIButton *)host imageView];
-        if (iv && iv.image && WCDViewIsVisibleIn(iv, host)) {
-            iconView = iv;
+        if (iv && iv.image && WCDViewIsVisibleIn(iv, host) && ![candidates containsObject:iv]) {
+            [candidates addObject:iv];
         }
     }
-    if (!iconView) {
-        iconView = WCDFindBackIconViewWalk(host, plate, 0);
-    }
-    if (!iconView || !iconView.superview) return;
-
-    if ([iconView.superview isKindOfClass:UIButton.class]) {
-        WCDResetButtonInsets((UIButton *)iconView.superview);
+    WCDCollectIconCandidatesWalk(host, bar, refInBar, box, candidates, 0);
+    if (candidates.count == 0) {
+        WCDCollectIconCandidatesWalk(bar, bar, refInBar, box, candidates, 0);
     }
 
-    UIView *refGlass = (plate && plate.window && !CGRectIsEmpty(plate.bounds)) ? plate : host;
-    CGRect refInSuper = [refGlass convertRect:refGlass.bounds toView:iconView.superview];
-    if (CGRectIsEmpty(refInSuper)) return;
-
-    CGRect f = iconView.frame;
-    if (f.size.width <= 0.0 || f.size.height <= 0.0) return;
-    f.origin.x = round(CGRectGetMidX(refInSuper) - f.size.width * 0.5);
-    f.origin.y = round(CGRectGetMidY(refInSuper) - f.size.height * 0.5);
-    if (fabs(iconView.frame.origin.x - f.origin.x) > 0.5 ||
-        fabs(iconView.frame.origin.y - f.origin.y) > 0.5) {
-        iconView.frame = f;
+    if (candidates.count > 0) {
+        for (UIView *iconView in candidates) {
+            if (iconView == host && plate && [plate isDescendantOfView:host]) {
+                // host itself is the icon and plate is its subview: shift host to plate, counter-shift plate
+                CGPoint plateMidInSuper = [plate convertPoint:CGPointMake(CGRectGetMidX(plate.bounds), CGRectGetMidY(plate.bounds))
+                                                       toView:host.superview];
+                CGFloat dx = round(plateMidInSuper.x - host.center.x);
+                CGFloat dy = round(plateMidInSuper.y - host.center.y);
+                if (fabs(dx) <= 36.0 && fabs(dy) <= 36.0) {
+                    host.transform = CGAffineTransformMakeTranslation(dx, dy);
+                    plate.transform = CGAffineTransformMakeTranslation(-dx, -dy);
+                }
+                continue;
+            }
+            if ([iconView.superview isKindOfClass:UIButton.class]) {
+                WCDResetButtonInsets((UIButton *)iconView.superview);
+            }
+            WCDTranslateViewCenterToPlate(iconView, refGlass);
+        }
     }
+
+    // Case C: standalone CAShapeLayer / image CALayer inside host
+    WCDCenterStandaloneLayers(host, refGlass);
+}
+
+static void WCDScheduleSearchBackAlign(UIView *host) {
+    if (!host) return;
+    NSNumber *pending = objc_getAssociatedObject(host, &WCDSearchBackAlignPendingKey);
+    if (pending.boolValue) return;
+    objc_setAssociatedObject(host, &WCDSearchBackAlignPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weakHost = host;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *strongHost = weakHost;
+        if (!strongHost) return;
+        objc_setAssociatedObject(strongHost, &WCDSearchBackAlignPendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIView *bar = WCDGetWeakViewAssoc(strongHost, &WCDSearchBackHostBarKey);
+        UIView *icon = WCDGetWeakViewAssoc(strongHost, &WCDSearchBackHostIconKey);
+        if (bar && WCDViewIsVisibleIn(strongHost, bar)) {
+            WCDAlignSearchBackIconAndGlass(strongHost, bar, icon);
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *strongHost = weakHost;
+        if (!strongHost) return;
+        UIView *bar = WCDGetWeakViewAssoc(strongHost, &WCDSearchBackHostBarKey);
+        UIView *icon = WCDGetWeakViewAssoc(strongHost, &WCDSearchBackHostIconKey);
+        if (bar && WCDViewIsVisibleIn(strongHost, bar)) {
+            WCDAlignSearchBackIconAndGlass(strongHost, bar, icon);
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *strongHost = weakHost;
+        if (!strongHost) return;
+        UIView *bar = WCDGetWeakViewAssoc(strongHost, &WCDSearchBackHostBarKey);
+        UIView *icon = WCDGetWeakViewAssoc(strongHost, &WCDSearchBackHostIconKey);
+        if (bar && WCDViewIsVisibleIn(strongHost, bar)) {
+            WCDAlignSearchBackIconAndGlass(strongHost, bar, icon);
+        }
+    });
 }
 
 static void WCDMountSearchBackGlassWithIcon(UIView *item, UIView *bar, UIView *explicitIcon) {
@@ -1226,6 +1459,7 @@ static void WCDMountSearchBackGlassWithIcon(UIView *item, UIView *bar, UIView *e
         WCDSetWeakViewAssoc(host, &WCDSearchBackHostIconKey, explicitIcon);
     }
     WCDAlignSearchBackIconAndGlass(host, bar, explicitIcon);
+    WCDScheduleSearchBackAlign(host);
 }
 
 static void WCDMountSearchBackGlass(UIView *item, UIView *bar) {
@@ -1238,6 +1472,7 @@ static void WCDHookUIButtonLayoutSubviews(id self, SEL selector) {
     if (bar && WCDViewIsVisibleIn((UIView *)self, bar)) {
         UIView *explicitIcon = WCDGetWeakViewAssoc(self, &WCDSearchBackHostIconKey);
         WCDAlignSearchBackIconAndGlass((UIView *)self, bar, explicitIcon);
+        WCDScheduleSearchBackAlign((UIView *)self);
     }
 }
 
@@ -1376,7 +1611,6 @@ static UIColor *WCDDetectContactsSurfaceColor(UITableView *table) {
     if (!table) return nil;
     UITraitCollection *tc = table.traitCollection;
     BOOL isDark = (tc.userInterfaceStyle == UIUserInterfaceStyleDark);
-    // In dark mode, skip #111111 (lum ~0.067) so we pick the real #191919 (lum ~0.098) cell surface.
     CGFloat minWhiteDark = 0.082;
     for (UITableViewCell *cell in table.visibleCells) {
         if (cell.bounds.size.height < 36.0) continue;
@@ -1456,13 +1690,11 @@ static void WCDFixContactsBlackLine(UITableView *table, UIView *root) {
     UIColor *surfaceColor = WCDDetectContactsSurfaceColor(table);
     if (!surfaceColor) return;
 
-    // 1. Repaint table background so any 4pt gap between tableHeaderView and row 0 matches cell color
     if (![table.backgroundColor isEqual:surfaceColor]) table.backgroundColor = surfaceColor;
     if (table.backgroundView && ![table.backgroundView.backgroundColor isEqual:surfaceColor]) {
         table.backgroundView.backgroundColor = surfaceColor;
     }
 
-    // 2. Clean section 0 header (including iOS 15+ backgroundConfiguration)
     UITableViewHeaderFooterView *sec0 = [table headerViewForSection:0];
     if (sec0 && sec0.bounds.size.height <= 20.0 && !WCDHasVisibleContent(sec0, 0)) {
         if (sec0.backgroundConfiguration) sec0.backgroundConfiguration = nil;
@@ -1483,7 +1715,6 @@ static void WCDFixContactsBlackLine(UITableView *table, UIView *root) {
         WCDCleanContactsHeaderBand(searchBar, tableW, searchBox, surfaceColor, 0);
     }
 
-    // 3. Only anchor the seam cover against the actual first row ("新的朋友"), never arbitrary scrolled rows
     UITableViewCell *firstRealCell = WCDFirstContactsDataCell(table);
     if (!firstRealCell) return;
 
@@ -1525,7 +1756,6 @@ static void WCDFixContactsBlackLine(UITableView *table, UIView *root) {
         }
     }
 
-    // 4. Seamless failsafe cover strictly in the empty padding between searchBox pill and row 0 ("新的朋友")
     CGFloat minAllowedY = firstCellMinY - 8.0;
     if (searchBox && WCDViewIsVisibleIn(searchBox, table)) {
         CGRect boxInTable = [searchBox convertRect:searchBox.bounds toView:table];
@@ -1553,6 +1783,10 @@ static void WCDFixContactsBlackLine(UITableView *table, UIView *root) {
 static void WCDHookMMUIVCLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalMMUIVCLayout)(self, selector);
     UIViewController *vc = (UIViewController *)self;
+    if ([vc isKindOfClass:NSClassFromString(@"NewMainFrameViewController")]) {
+        WCDTrackMainFrameNavItem(vc);
+        return;
+    }
     if (!WCDIsContactsRootVC(vc)) return;
     UIView *root = vc.viewIfLoaded;
     if (!root || !root.window) return;
@@ -2125,6 +2359,27 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     installed += WCDInstallMethod(UITableView.class, @selector(layoutSubviews),
                                   (IMP)WCDHookTableViewLayout, &WCDOriginalTableViewLayout,
                                   @encode(void), 2, NULL);
+    installed += WCDInstallMethod(UINavigationItem.class, @selector(setRightBarButtonItems:animated:),
+                                  (IMP)WCDHookSetRightBarButtonItemsAnimated, &WCDOriginalSetRightBarButtonItemsAnimated,
+                                  @encode(void), 4, NULL);
+    installed += WCDInstallMethod(UINavigationItem.class, @selector(setRightBarButtonItems:),
+                                  (IMP)WCDHookSetRightBarButtonItems, &WCDOriginalSetRightBarButtonItems,
+                                  @encode(void), 3, @encode(id));
+    installed += WCDInstallMethod(UINavigationItem.class, @selector(setRightBarButtonItem:animated:),
+                                  (IMP)WCDHookSetRightBarButtonItemAnimated, &WCDOriginalSetRightBarButtonItemAnimated,
+                                  @encode(void), 4, NULL);
+    installed += WCDInstallMethod(UINavigationItem.class, @selector(setRightBarButtonItem:),
+                                  (IMP)WCDHookSetRightBarButtonItem, &WCDOriginalSetRightBarButtonItem,
+                                  @encode(void), 3, @encode(id));
+    installed += WCDInstallMethod(UINavigationItem.class, sel_registerName("setRightBarButtonItemGroups:"),
+                                  (IMP)WCDHookSetRightBarButtonItemGroups, &WCDOriginalSetRightBarButtonItemGroups,
+                                  @encode(void), 3, @encode(id));
+    installed += WCDInstallMethod(UIBarButtonItem.class, sel_registerName("setHidden:"),
+                                  (IMP)WCDHookBarItemSetHidden, &WCDOriginalBarItemSetHidden,
+                                  @encode(void), 3, @encode(BOOL));
+    installed += WCDInstallMethod(UIBarButtonItem.class, sel_registerName("setHidesSharedBackground:"),
+                                  (IMP)WCDHookBarItemSetHidesSharedBg, &WCDOriginalBarItemSetHidesSharedBg,
+                                  @encode(void), 3, @encode(BOOL));
     installed += WCDInstallMethod(NSClassFromString(@"VerticalWebSearch"), sel_registerName("associateSearchBarWith:"),
                                   (IMP)WCDHookBrandSearchHeader, &WCDOriginalBrandSearchHeader,
                                   @encode(id), 3, @encode(id));
