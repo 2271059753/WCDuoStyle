@@ -559,10 +559,19 @@ static BOOL WCDIsMainFrameBarButtonItem(UIBarButtonItem *item) {
     for (UIBarButtonItem *candidate in mainNavItem.rightBarButtonItems) {
         if (candidate == item) return YES;
     }
-    if (@available(iOS 16.0, *)) {
-        for (UIBarButtonItemGroup *group in mainNavItem.rightBarButtonItemGroups) {
-            for (UIBarButtonItem *candidate in group.barButtonItems) {
-                if (candidate == item) return YES;
+    SEL groupsSel = sel_registerName("rightBarButtonItemGroups");
+    if ([mainNavItem respondsToSelector:groupsSel]) {
+        id groupsObj = ((id (*)(id, SEL))objc_msgSend)(mainNavItem, groupsSel);
+        if ([groupsObj isKindOfClass:NSArray.class]) {
+            SEL itemsSel = sel_registerName("barButtonItems");
+            for (id group in (NSArray *)groupsObj) {
+                if (![group respondsToSelector:itemsSel]) continue;
+                id groupItems = ((id (*)(id, SEL))objc_msgSend)(group, itemsSel);
+                if ([groupItems isKindOfClass:NSArray.class]) {
+                    for (id candidate in (NSArray *)groupItems) {
+                        if (candidate == item) return YES;
+                    }
+                }
             }
         }
     }
@@ -583,7 +592,8 @@ static void WCDRunWithoutNavBarTransition(void (^block)(void)) {
 }
 
 static void WCDHookSetRightBarButtonItemsAnimated(id self, SEL selector, NSArray<UIBarButtonItem *> *items, BOOL animated) {
-    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+    UINavigationItem *mainNavItem = WCDMainFrameNavItem;
+    if (mainNavItem && self == mainNavItem) {
         WCDRunWithoutNavBarTransition(^{
             ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *, BOOL))WCDOriginalSetRightBarButtonItemsAnimated)(self, selector, items, NO);
         });
@@ -593,7 +603,8 @@ static void WCDHookSetRightBarButtonItemsAnimated(id self, SEL selector, NSArray
 }
 
 static void WCDHookSetRightBarButtonItems(id self, SEL selector, NSArray<UIBarButtonItem *> *items) {
-    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+    UINavigationItem *mainNavItem = WCDMainFrameNavItem;
+    if (mainNavItem && self == mainNavItem) {
         WCDRunWithoutNavBarTransition(^{
             ((void (*)(id, SEL, NSArray<UIBarButtonItem *> *))WCDOriginalSetRightBarButtonItems)(self, selector, items);
         });
@@ -603,7 +614,8 @@ static void WCDHookSetRightBarButtonItems(id self, SEL selector, NSArray<UIBarBu
 }
 
 static void WCDHookSetRightBarButtonItemAnimated(id self, SEL selector, UIBarButtonItem *item, BOOL animated) {
-    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+    UINavigationItem *mainNavItem = WCDMainFrameNavItem;
+    if (mainNavItem && self == mainNavItem) {
         WCDRunWithoutNavBarTransition(^{
             ((void (*)(id, SEL, UIBarButtonItem *, BOOL))WCDOriginalSetRightBarButtonItemAnimated)(self, selector, item, NO);
         });
@@ -613,7 +625,8 @@ static void WCDHookSetRightBarButtonItemAnimated(id self, SEL selector, UIBarBut
 }
 
 static void WCDHookSetRightBarButtonItem(id self, SEL selector, UIBarButtonItem *item) {
-    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+    UINavigationItem *mainNavItem = WCDMainFrameNavItem;
+    if (mainNavItem && self == mainNavItem) {
         WCDRunWithoutNavBarTransition(^{
             ((void (*)(id, SEL, UIBarButtonItem *))WCDOriginalSetRightBarButtonItem)(self, selector, item);
         });
@@ -622,14 +635,15 @@ static void WCDHookSetRightBarButtonItem(id self, SEL selector, UIBarButtonItem 
     ((void (*)(id, SEL, UIBarButtonItem *))WCDOriginalSetRightBarButtonItem)(self, selector, item);
 }
 
-static void WCDHookSetRightBarButtonItemGroups(id self, SEL selector, NSArray<UIBarButtonItemGroup *> *groups) {
-    if (WCDMainFrameNavItem && self == WCDMainFrameNavItem) {
+static void WCDHookSetRightBarButtonItemGroups(id self, SEL selector, id groups) {
+    UINavigationItem *mainNavItem = WCDMainFrameNavItem;
+    if (mainNavItem && self == mainNavItem) {
         WCDRunWithoutNavBarTransition(^{
-            ((void (*)(id, SEL, NSArray<UIBarButtonItemGroup *> *))WCDOriginalSetRightBarButtonItemGroups)(self, selector, groups);
+            ((void (*)(id, SEL, id))WCDOriginalSetRightBarButtonItemGroups)(self, selector, groups);
         });
         return;
     }
-    ((void (*)(id, SEL, NSArray<UIBarButtonItemGroup *> *))WCDOriginalSetRightBarButtonItemGroups)(self, selector, groups);
+    ((void (*)(id, SEL, id))WCDOriginalSetRightBarButtonItemGroups)(self, selector, groups);
 }
 
 static void WCDHookBarItemSetHidden(id self, SEL selector, BOOL hidden) {
@@ -1259,8 +1273,6 @@ static void WCDTranslateViewCenterToPlate(UIView *view, UIView *plate) {
         }
     }
 
-    // Convert plate center into view.superview coordinate space and compute idempotent translation
-    // relative to view.center (which is unaffected by view.transform!).
     CGPoint plateCenterInPlate = CGPointMake(CGRectGetMidX(plate.bounds), CGRectGetMidY(plate.bounds));
     CGPoint targetCenter = [plate convertPoint:plateCenterInPlate toView:view.superview];
     CGFloat dx = round(targetCenter.x - view.center.x);
@@ -1302,7 +1314,6 @@ static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *ex
     UIView *plate = WCDFindBackGlassPlate(host, bar);
     UIView *box = WCDFindSearchBoxInBar(bar);
 
-    // Normalize glass plate into a clean circle aligned vertically with the search box if stretched.
     if (plate && plate.superview && plate != host && ![host isDescendantOfView:plate] &&
         WCDViewIsVisibleIn(box, bar)) {
         CGRect plateInBar = [plate convertRect:plate.bounds toView:bar];
@@ -1348,13 +1359,11 @@ static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *ex
     CGRect refInBar = [refGlass convertRect:refGlass.bounds toView:bar];
     if (CGRectIsEmpty(refInBar)) return;
 
-    // Case A: plate is NOT a descendant of host, and host itself is smaller / off-center inside plate
     if (plate && plate != host && ![plate isDescendantOfView:host] &&
         host.bounds.size.width <= plate.bounds.size.width - 4.0) {
         WCDTranslateViewCenterToPlate(host, refGlass);
     }
 
-    // Case B: collect every icon candidate inside host, explicitIcon (even if sibling in bar!), or bar near plate
     NSMutableArray<UIView *> *candidates = [NSMutableArray array];
     if (explicitIcon && explicitIcon != plate && WCDViewIsVisibleIn(explicitIcon, bar)) {
         [candidates addObject:explicitIcon];
@@ -1373,7 +1382,6 @@ static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *ex
     if (candidates.count > 0) {
         for (UIView *iconView in candidates) {
             if (iconView == host && plate && [plate isDescendantOfView:host]) {
-                // host itself is the icon and plate is its subview: shift host to plate, counter-shift plate
                 CGPoint plateMidInSuper = [plate convertPoint:CGPointMake(CGRectGetMidX(plate.bounds), CGRectGetMidY(plate.bounds))
                                                        toView:host.superview];
                 CGFloat dx = round(plateMidInSuper.x - host.center.x);
@@ -1391,7 +1399,6 @@ static void WCDAlignSearchBackIconAndGlass(UIView *host, UIView *bar, UIView *ex
         }
     }
 
-    // Case C: standalone CAShapeLayer / image CALayer inside host
     WCDCenterStandaloneLayers(host, refGlass);
 }
 
@@ -1437,7 +1444,6 @@ static void WCDMountSearchBackGlassWithIcon(UIView *item, UIView *bar, UIView *e
 
     UIView *existingPlate = WCDFindBackGlassPlate(host, bar);
     if (!existingPlate) {
-        // WeChat uses this attachment for its own floating capsule buttons.
         SEL attach = sel_registerName("attachCapsuleGlassBackgroundToEntryView:");
         if (WCDMethodMatches(class_getClassMethod(UIView.class, attach), @encode(id), 3, @encode(id))) {
             id plate;
